@@ -5,15 +5,16 @@
 //! *all* its incident curves within the declared source uncertainty. Use that
 //! position consistently throughout the display shell or leave it untouched.
 
+use super::policy_geometry::{PolicyCurve, PolicySurface};
 use truck_meshalgo::prelude::*;
 use truck_meshalgo::tessellation::source_edge::{
     ParamTraversal, SOURCE_INCIDENCE_TOLERANCE, SourceEdgeTraversal as Traversal,
     establish_source_edge_traversal as traverse,
 };
-use truck_stepio::r#in::step_geometry::{Curve3D, Surface};
+use truck_stepio::r#in::step_geometry::Curve3D;
 use truck_topology::compress::{CompressedEdge, CompressedShell};
 
-type Shell = CompressedShell<Point3, Curve3D, Surface>;
+type Shell = CompressedShell<Point3, PolicyCurve, PolicySurface>;
 
 pub(super) fn reconcile(shell: &mut Shell, tol: f64) {
     let Some(eps) = shell
@@ -24,7 +25,7 @@ pub(super) fn reconcile(shell: &mut Shell, tol: f64) {
     };
     for edge in &shell.edges {
         if !matches!(
-            edge.curve,
+            edge.curve.inner(),
             Curve3D::BSplineCurve(_) | Curve3D::NurbsCurve(_)
         ) {
             continue;
@@ -38,7 +39,7 @@ pub(super) fn reconcile(shell: &mut Shell, tol: f64) {
 
 fn candidate(
     shell: &Shell,
-    edge: &CompressedEdge<Curve3D>,
+    edge: &CompressedEdge<PolicyCurve>,
     eps: f64,
     tol: f64,
 ) -> Option<(usize, Point3)> {
@@ -122,24 +123,53 @@ mod tests {
         let p = Point3::new(0., 0., 0.);
         let q = Point3::new(1., offset, 0.);
         let r = Point3::new(0., -1., 0.);
+        let wrap = |c| PolicyCurve::new(c, Default::default(), false);
         Shell {
             vertices: vec![p, q, r],
             edges: vec![
                 CompressedEdge {
                     vertices: (0, 1),
-                    curve: Curve3D::BSplineCurve(BSplineCurve::new(
+                    curve: wrap(Curve3D::BSplineCurve(BSplineCurve::new(
                         KnotVec::bezier_knot(1),
                         vec![Point3::new(-1., offset, 0.), q],
-                    )),
+                    ))),
                 },
                 CompressedEdge {
                     vertices: (2, 0),
-                    curve: Curve3D::Line(Line(r, Point3::new(0., neighbor, 0.))),
+                    curve: wrap(Curve3D::Line(Line(r, Point3::new(0., neighbor, 0.)))),
                 },
             ],
             faces: vec![],
             source_geometric_uncertainty: Some(EPS),
         }
+    }
+
+    #[test]
+    fn scan_cache_is_exact_even_one_ulp_off_grid() {
+        let mut shell = junction(1.8 * EPS, 0.);
+        let mut direct = shell.clone();
+        crate::step::traversal_grid::prepare(&mut shell, 0.01);
+        let curve = &shell.edges[0].curve;
+        let grid = curve.grid.as_ref().unwrap();
+        let t = 0.5_f64;
+        assert_eq!(grid.get(t), Some(curve.inner().subs(t)));
+        for u in [t.next_up(), t.next_down(), -0.1, 1.1] {
+            assert_eq!(grid.get(u), None);
+            assert_eq!(curve.subs(u), curve.inner().subs(u));
+        }
+        assert!(shell.edges[1].curve.grid.is_none());
+        reconcile(&mut shell, 0.01);
+        reconcile(&mut direct, 0.01);
+        assert_eq!(shell.vertices, direct.vertices);
+        assert!(shell.vertices[0].y > 0.);
+    }
+
+    #[test]
+    fn ordinary_spline_endpoints_need_no_scan_buffer() {
+        let mut shell = junction(0., 0.);
+        shell.vertices[0] = Point3::new(-1., 0., 0.);
+        crate::step::traversal_grid::prepare(&mut shell, 0.01);
+        assert!(shell.edges[0].curve.grid.is_none());
     }
 
     #[test]

@@ -174,6 +174,7 @@ pub struct PolicyCurve {
     policy: MeshingPolicy,
     eligible: bool,
     pub(super) retry_tolerance: f64,
+    pub(super) grid: Option<std::sync::Arc<super::traversal_grid::Grid>>,
     linear_trim: Option<(f64, f64)>,
 }
 
@@ -185,6 +186,7 @@ impl PolicyCurve {
             policy,
             eligible,
             retry_tolerance: f64::INFINITY,
+            grid: None,
             linear_trim: None,
         }
     }
@@ -200,7 +202,10 @@ impl ParametricCurve for PolicyCurve {
     type Vector = Vector3;
     #[inline]
     fn subs(&self, t: f64) -> Self::Point {
-        self.inner.subs(t)
+        self.grid
+            .as_ref()
+            .and_then(|grid| grid.get(t))
+            .unwrap_or_else(|| self.inner.subs(t))
     }
     #[inline]
     fn der(&self, t: f64) -> Self::Vector {

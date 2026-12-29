@@ -21,6 +21,7 @@ mod shared_vertex;
 pub mod spline_carrier;
 mod tessellated;
 pub mod torus_deck;
+mod traversal_grid;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
@@ -694,7 +695,7 @@ fn report_step_losses(
 /// implementation. Only the scene organization differs.
 fn mesh_shell(
     declared: usize,
-    mut shell: CompressedShell<Point3, Curve3D, Surface>,
+    shell: CompressedShell<Point3, Curve3D, Surface>,
     tolerance: f64,
     closure_map: &std::collections::HashMap<u64, lattice::SplineAxisClosure>,
     signed_torus_surfaces: &HashSet<u64>,
@@ -728,7 +729,6 @@ fn mesh_shell(
             torus_census: BTreeMap::new(),
         });
     }
-    shared_vertex::reconcile(&mut shell, tolerance);
     // Periodicity now reaches the tessellator as a descriptor built
     // from the concrete STEP representation, not as a bare accessor
     // result. See src/step/lattice.rs and REFINEMENT_AUDIT.md §6.
@@ -746,6 +746,8 @@ fn mesh_shell(
         closure_map,
         signed_torus_surfaces,
     );
+    traversal_grid::prepare(&mut wrapped, tolerance);
+    shared_vertex::reconcile(&mut wrapped, tolerance);
     policy_geometry::trim_linear_edges(&mut wrapped, tolerance);
     let outcome = ruled_refinement::triangulate(&mut wrapped, tolerance, |shell| {
         shell.robust_triangulation_with_inverse_retry_outcome(
