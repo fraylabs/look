@@ -565,6 +565,7 @@ fn main() -> anyhow::Result<()> {
         let is_target = |s: &Surface| target_surfaces.iter().any(|t| t == s);
 
         let period_lattice = CertifiedLattice {
+            cone_apex: None,
             u: AxisPeriodStatus::NonPeriodic,
             v: AxisPeriodStatus::Uncertified { declared: 1.0 },
         };

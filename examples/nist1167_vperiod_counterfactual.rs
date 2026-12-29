@@ -267,6 +267,7 @@ fn main() -> anyhow::Result<()> {
             (
                 "uncert-v1.0",
                 CertifiedLattice {
+                    cone_apex: None,
                     u: AxisPeriodStatus::NonPeriodic,
                     v: AxisPeriodStatus::Uncertified { declared: 1.0 },
                 },
@@ -274,6 +275,7 @@ fn main() -> anyhow::Result<()> {
             (
                 "exact-v1.0",
                 CertifiedLattice {
+                    cone_apex: None,
                     u: AxisPeriodStatus::NonPeriodic,
                     v: AxisPeriodStatus::Exact {
                         period: 1.0,
