@@ -391,3 +391,28 @@ fn assert_ribbon(mesh: &look::scene::Geometry, sense: f32) {
     let expected_area = 2.0 * std::f32::consts::TAU * 3.0 * 8.0;
     assert!((area / expected_area - 1.0).abs() < 0.01, "area {area}");
 }
+
+#[test]
+fn ruled_strip_with_a_split_rail_is_consistently_oriented() {
+    // Two copies of y = x(10-x)/5, separated by 0.01. Splitting one
+    // rail at x=3.1 makes the boundary samples fall out of phase.
+    let scene = compile_scene(&fixture("strip.step"), UpAxis::Z, &mut Timings::default()).unwrap();
+    let mesh = &scene.geometries[0];
+    let mut directed = std::collections::HashSet::new();
+    let mut area = 0.0;
+    for tri in mesh.indices.chunks_exact(3) {
+        let [a, b, c] = [tri[0], tri[1], tri[2]]
+            .map(|i| glam::Vec3::from(mesh.vertices[i as usize].position).as_dvec3());
+        let twice = (b - a).cross(c - a).z;
+        assert!(twice > 0.0, "folded or collapsed triangle at {a}");
+        area += twice * 0.5;
+        let key = |v: glam::DVec3| v.to_array().map(f64::to_bits);
+        for (p, q) in [(a, b), (b, c), (c, a)] {
+            assert!(
+                directed.insert((key(p), key(q))),
+                "repeated directed edge at {p}"
+            );
+        }
+    }
+    assert!((area - 0.1).abs() < 0.002, "area {area}");
+}

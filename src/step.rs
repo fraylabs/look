@@ -16,6 +16,7 @@ pub mod lattice;
 pub mod meshing_policy;
 pub mod part21;
 pub mod policy_geometry;
+mod ruled_refinement;
 mod shared_vertex;
 pub mod spline_carrier;
 mod tessellated;
@@ -495,7 +496,14 @@ fn parse_step_table(
                         .and_then(|id| face_appearances.get(&id))
                         .map(|appearance| appearance.color)
                         .unwrap_or([1.0; 4]);
-                    append_polygon(&polygon, color, &mut positions, &mut indices, &mut colors);
+                    append_polygon(
+                        &polygon,
+                        color,
+                        &mut positions,
+                        &mut indices,
+                        &mut colors,
+                        None,
+                    );
                 }
                 faces.total += mesh.tally.total;
                 faces.unsurfaced += mesh.tally.unsurfaced;
@@ -739,20 +747,22 @@ fn mesh_shell(
         signed_torus_surfaces,
     );
     policy_geometry::trim_linear_edges(&mut wrapped, tolerance);
-    let outcome = wrapped.robust_triangulation_with_inverse_retry_outcome(
-        tolerance,
-        |s: &policy_geometry::PolicySurface| {
-            lattice::lattice_of_with_closure(s.inner(), s.source_closure())
-        },
-        |s: &policy_geometry::PolicySurface| lattice::support_schema_of(s.inner()),
-        |c: &policy_geometry::PolicyCurve| lattice::curve_schema_of(c.inner()),
-        |s: &policy_geometry::PolicySurface| cylinder::identify_source_cylinder_opt(s.inner()),
-        |c: &policy_geometry::PolicyCurve| lattice::cylinder_curve_schema_of(c.inner()),
-        |c: &policy_geometry::PolicyCurve| lattice::cylinder_curve_family_of(c.inner()),
-        |s: &policy_geometry::PolicySurface| cone::identify_source_cone_opt(s.inner()),
-        |s: &policy_geometry::PolicySurface| torus_deck::identify_source_torus_opt(s.inner()),
-        |s: &policy_geometry::PolicySurface| s.native_inverse_retry(),
-    );
+    let outcome = ruled_refinement::triangulate(&mut wrapped, tolerance, |shell| {
+        shell.robust_triangulation_with_inverse_retry_outcome(
+            tolerance,
+            |s: &policy_geometry::PolicySurface| {
+                lattice::lattice_of_with_closure(s.inner(), s.source_closure())
+            },
+            |s: &policy_geometry::PolicySurface| lattice::support_schema_of(s.inner()),
+            |c: &policy_geometry::PolicyCurve| lattice::curve_schema_of(c.inner()),
+            |s: &policy_geometry::PolicySurface| cylinder::identify_source_cylinder_opt(s.inner()),
+            |c: &policy_geometry::PolicyCurve| lattice::cylinder_curve_schema_of(c.inner()),
+            |c: &policy_geometry::PolicyCurve| lattice::cylinder_curve_family_of(c.inner()),
+            |s: &policy_geometry::PolicySurface| cone::identify_source_cone_opt(s.inner()),
+            |s: &policy_geometry::PolicySurface| torus_deck::identify_source_torus_opt(s.inner()),
+            |s: &policy_geometry::PolicySurface| s.native_inverse_retry(),
+        )
+    });
     let meshed = outcome.shell;
     // A face that could not be meshed is dropped from the polygon
     // without comment, so count them here while the structure still
@@ -1111,17 +1121,14 @@ fn tessellate_definitions(
                             .and_then(|id| face_appearances.get(&id))
                             .map(|appearance| appearance.color)
                             .unwrap_or([1.0; 4]);
-                        for triangle in polygon.tri_faces() {
-                            for vertex in triangle {
-                                let normal = vertex
-                                    .nor
-                                    .and_then(|index| polygon.normals().get(index))
-                                    .map(|n| [n.x as f32, n.y as f32, n.z as f32])
-                                    .unwrap_or([0.0; 3]);
-                                surface_normals.push(normal);
-                            }
-                        }
-                        append_polygon(polygon, color, &mut positions, &mut indices, &mut colors);
+                        append_polygon(
+                            polygon,
+                            color,
+                            &mut positions,
+                            &mut indices,
+                            &mut colors,
+                            Some(&mut surface_normals),
+                        );
                     }
                     faces.declared += mesh.tally.declared;
                     faces.total += mesh.tally.total;
@@ -1374,6 +1381,7 @@ fn append_polygon(
     positions: &mut Vec<[f32; 3]>,
     indices: &mut Vec<u32>,
     colors: &mut Vec<[f32; 4]>,
+    mut normals: Option<&mut Vec<[f32; 3]>>,
 ) {
     let vertices = polygon.positions();
     // The triangle count is known, and these buffers reach tens of megabytes
@@ -1385,11 +1393,29 @@ fn append_polygon(
     indices.reserve(incoming);
     colors.reserve(incoming);
     for face in polygon.tri_faces() {
-        for vertex in face {
-            let point = vertices[vertex.pos];
+        let points = face.map(|vertex| {
+            let p = vertices[vertex.pos];
+            [p.x as f32, p.y as f32, p.z as f32]
+        });
+        // Distinct grid rows in f64 can coincide in the render buffer.
+        // A repeated endpoint contributes no boundary after projection.
+        // Never cull by an area epsilon, which would open thin features.
+        let [a, b, c] = points;
+        if a == b || b == c || c == a {
+            continue;
+        }
+        for (vertex, point) in face.iter().zip(points) {
             indices.push(positions.len() as u32);
-            positions.push([point.x as f32, point.y as f32, point.z as f32]);
+            positions.push(point);
             colors.push(color);
+            if let Some(out) = normals.as_mut() {
+                let normal = vertex
+                    .nor
+                    .and_then(|i| polygon.normals().get(i))
+                    .map(|n| [n.x as f32, n.y as f32, n.z as f32])
+                    .unwrap_or([0.0; 3]);
+                out.push(normal);
+            }
         }
     }
 }
@@ -1405,6 +1431,41 @@ fn describe(failures: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_precision_collapses_only_identical_endpoints() {
+        let mut attributes = StandardAttributes::default();
+        attributes.positions = vec![
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0 + 1e-12, 0.0, 0.0),
+            Point3::new(1.0 + f32::EPSILON as f64, 0.0, 0.0),
+            Point3::new(1.0, 1.0, 0.0),
+        ];
+        let v = |pos| StandardVertex {
+            pos,
+            uv: None,
+            nor: None,
+        };
+        let mesh = PolygonMesh::debug_new(
+            attributes,
+            Faces::from_tri_and_quad_faces(vec![[v(0), v(1), v(3)], [v(1), v(2), v(3)]], vec![]),
+        );
+        let (mut positions, mut indices, mut colors) = (vec![], vec![], vec![]);
+        let mut normals = vec![];
+        append_polygon(
+            &mesh,
+            [1.0; 4],
+            &mut positions,
+            &mut indices,
+            &mut colors,
+            Some(&mut normals),
+        );
+        assert_eq!(normals.len(), 3);
+        assert_eq!(indices, [0, 1, 2]);
+        assert_eq!(positions.len(), 3);
+        assert_ne!(positions[0], positions[1]);
+        assert_eq!(colors.len(), 3);
+    }
 
     /// A metre-scale export is the case an absolute floor got wrong. Onshape
     /// writes `SI_UNIT($, .METRE.)`, so a part 100 mm across has a diameter of

@@ -173,6 +173,7 @@ pub struct PolicyCurve {
     inner: Curve3D,
     policy: MeshingPolicy,
     eligible: bool,
+    pub(super) retry_tolerance: f64,
     linear_trim: Option<(f64, f64)>,
 }
 
@@ -183,6 +184,7 @@ impl PolicyCurve {
             inner,
             policy,
             eligible,
+            retry_tolerance: f64::INFINITY,
             linear_trim: None,
         }
     }
@@ -252,7 +254,8 @@ impl ParameterDivision1D for PolicyCurve {
             // already world-space. Forward unchanged.
             tol
         };
-        self.inner.parameter_division(range, eff)
+        self.inner
+            .parameter_division(range, eff.min(self.retry_tolerance))
     }
 }
 
@@ -332,6 +335,7 @@ pub struct PolicySurface {
     u_quotient: Option<QuotientAxis>,
     /// The cover→native evaluator quotient on the `v` axis, when certified.
     v_quotient: Option<QuotientAxis>,
+    pub(super) ruled_retry: Option<super::ruled_refinement::Sampling>,
     native_inverse_recovery: bool,
     native_control_hull: std::sync::OnceLock<Option<(Point3, Point3)>>,
 }
@@ -346,6 +350,7 @@ impl PolicySurface {
             source_closure: None,
             u_quotient: None,
             v_quotient: None,
+            ruled_retry: None,
             native_inverse_recovery: false,
             native_control_hull: std::sync::OnceLock::new(),
         }
@@ -381,6 +386,7 @@ impl PolicySurface {
             source_closure,
             u_quotient,
             v_quotient,
+            ruled_retry: None,
             native_inverse_recovery: false,
             native_control_hull: std::sync::OnceLock::new(),
         }
@@ -811,6 +817,9 @@ impl ParameterDivision2D for PolicySurface {
         range: ((f64, f64), (f64, f64)),
         tol: f64,
     ) -> (Vec<f64>, Vec<f64>) {
+        if let Some(sampling) = self.ruled_retry {
+            return sampling.division(&self.inner, range, tol);
+        }
         // A source-certified periodic spline axis must be subdivided in one
         // locally coherent physical chart — its native fundamental domain — or
         // the recursive bilinear error estimator reads seam-adjacent corners as
