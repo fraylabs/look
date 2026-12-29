@@ -147,6 +147,20 @@ mod tests {
     #[test]
     fn scan_cache_is_exact_even_one_ulp_off_grid() {
         let mut shell = junction(1.8 * EPS, 0.);
+        // Use three controls so this tests the sampled grid, not the
+        // two-control direct evaluator.
+        shell.edges[0].curve = PolicyCurve::new(
+            Curve3D::BSplineCurve(BSplineCurve::new(
+                KnotVec::bezier_knot(2),
+                vec![
+                    Point3::new(-1., 1.8 * EPS, 0.),
+                    Point3::new(0., 1.8 * EPS, 0.),
+                    shell.vertices[1],
+                ],
+            )),
+            Default::default(),
+            false,
+        );
         let mut direct = shell.clone();
         crate::step::traversal_grid::prepare(&mut shell, 0.01);
         let curve = &shell.edges[0].curve;

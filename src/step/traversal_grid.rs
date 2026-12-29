@@ -23,13 +23,25 @@ const INTERVALS: usize = 1 << 17;
 static AVAILABLE: AtomicUsize = AtomicUsize::new(16);
 
 #[derive(Debug)]
-pub(super) struct Grid {
+pub(super) enum Grid {
+    Linear {
+        lo: f64,
+        hi: f64,
+        inverse: f64,
+        a: Point3,
+        b: Point3,
+    },
+    Samples(Samples),
+}
+
+#[derive(Debug)]
+pub(super) struct Samples {
     origin: f64,
     step: f64,
     points: Vec<Point3>,
 }
 
-impl Drop for Grid {
+impl Drop for Samples {
     fn drop(&mut self) {
         AVAILABLE.fetch_add(1, Ordering::Relaxed);
     }
@@ -45,10 +57,28 @@ impl Grid {
         {
             return None;
         }
+        // Two clamped controls have just one nonzero span. Keep the
+        // basis formula instead of a table, freeing slots for splines
+        // whose basis evaluation actually benefits from caching.
+        if let Curve3D::BSplineCurve(s) = curve
+            && let &[a, b] = s.control_points().as_slice()
+            && s.degree() == 1
+            && s.knot_vec()[0] == origin
+            && s.knot_vec()[3] == end
+            && end - origin > TOLERANCE
+        {
+            return Some(Self::Linear {
+                lo: origin,
+                hi: end,
+                inverse: (end - origin).recip(),
+                a,
+                b,
+            });
+        }
         AVAILABLE
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .ok()?;
-        let mut grid = Self {
+        let mut grid = Samples {
             origin,
             step,
             points: vec![],
@@ -58,11 +88,38 @@ impl Grid {
             .with_min_len(2048)
             .map(|i| curve.subs(origin + step * i as f64))
             .collect();
-        Some(grid)
+        Some(Self::Samples(grid))
     }
 
     #[inline]
     pub(super) fn get(&self, t: f64) -> Option<Point3> {
+        match self {
+            Self::Linear {
+                lo,
+                hi,
+                inverse,
+                a,
+                b,
+            } => {
+                // Match Truck's order of operations for the degree-one
+                // basis and the weighted control-point sum. Keep general
+                // evaluation for parameters outside the clamped span.
+                if !(*lo..=*hi).contains(&t) {
+                    return None;
+                }
+                let left = inverse * (hi - t);
+                Some(Point3::from_vec(
+                    (Vector3::zero() + a.to_vec() * left) + b.to_vec() * (1.0 - left),
+                ))
+            }
+            Self::Samples(samples) => samples.get(t),
+        }
+    }
+}
+
+impl Samples {
+    #[inline]
+    fn get(&self, t: f64) -> Option<Point3> {
         let i = ((t - self.origin) / self.step).round() as usize;
         let p = self.points.as_slice().get(i)?;
         // No interpolation or snapping, including at the ends of the scan.
@@ -84,5 +141,31 @@ pub(super) fn prepare(shell: &mut CompressedShell<Point3, PolicyCurve, PolicySur
         {
             edge.curve.grid = Some(Arc::new(grid));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use truck_stepio::r#in::step_geometry::{BSplineCurve, KnotVec};
+
+    #[test]
+    fn clamped_span_matches_truck_across_the_scan() {
+        let (lo, hi) = (-0.125, 5.78);
+        let a = Point3::new(-1.0, 1.0, 0.0);
+        let b = Point3::new(0.25, -7.2, -0.0);
+        let curve = Curve3D::BSplineCurve(BSplineCurve::new(
+            KnotVec::from(vec![lo, lo, hi, hi]),
+            vec![a, b],
+        ));
+        let grid = Grid::build(&curve, a.midpoint(b), b, 0.01).unwrap();
+        assert!(matches!(grid, Grid::Linear { .. }));
+        for i in 0..=INTERVALS {
+            let t = lo + (hi - lo) / INTERVALS as f64 * i as f64;
+            let bits = |p: Point3| [p.x, p.y, p.z].map(f64::to_bits);
+            assert_eq!(bits(grid.get(t).unwrap()), bits(curve.subs(t)));
+        }
+        assert!(grid.get(lo - 1.0).is_none());
+        assert!(grid.get(hi + 1.0).is_none());
     }
 }
