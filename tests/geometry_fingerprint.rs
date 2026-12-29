@@ -82,6 +82,11 @@ fn fingerprint(name: &str) -> Fingerprint {
 /// was verified to still reproduce its own goldens under the same toolchain
 /// -- so the drift is attributable to bc96e82 alone and is a single
 /// cross-platform truth, not a per-platform split.
+///
+/// 815d754 added transverse interior rows to rectangular periodic strips.
+/// Replaying 474d98e and its child 815d754 on the same toolchain isolated
+/// the increase from 1704/9380 to 2390/11742 triangles. The latter counts
+/// also hold on 387f94f before winding-trim refinement.
 fn assert_bounds_near(f: &Fingerprint, min: [f32; 3], max: [f32; 3], what: &str) {
     let mut diag = 0.0f32;
     for a in 0..3 {
@@ -102,19 +107,19 @@ fn assert_bounds_near(f: &Fingerprint, min: [f32; 3], max: [f32; 3], what: &str)
 #[test]
 fn bracket_tessellates_to_a_known_mesh() {
     let f = fingerprint("bracket.step");
-    assert_eq!(f.triangles, 1704, "bracket triangle count moved");
-    assert_eq!(f.vertices, 5112, "bracket vertex count moved");
+    assert_eq!(f.triangles, 2390, "bracket triangle count moved");
+    assert_eq!(f.vertices, 7170, "bracket vertex count moved");
     assert_bounds_near(&f, [-9.0, -9.0, 0.0], [60.0, 40.0, 22.0], "bracket");
 }
 
 #[test]
 fn washer_with_circular_edges_tessellates_to_a_known_mesh() {
     // The fixture that BG-CE-006's circle work is about, and modelled in
-    // metres -- 9,380 triangles over a part 10mm across, which is why its
+    // metres -- 11,742 triangles over a part 10mm across, which is why its
     // triangle count is a sharp instrument for a tolerance change.
     let f = fingerprint("washer_circular_edges.step");
-    assert_eq!(f.triangles, 9380, "washer triangle count moved");
-    assert_eq!(f.vertices, 28140, "washer vertex count moved");
+    assert_eq!(f.triangles, 11742, "washer triangle count moved");
+    assert_eq!(f.vertices, 35226, "washer vertex count moved");
     assert_bounds_near(
         &f,
         [-0.016, -0.004_999_012, -0.02],

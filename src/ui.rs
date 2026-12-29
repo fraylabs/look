@@ -648,6 +648,7 @@ mod tests {
     #[test]
     fn test_generate_html_viewer_embedding() {
         let geom = Geometry {
+            surface_normals: None,
             vertices: vec![
                 Vertex {
                     position: [0.0, 0.0, 0.0],
@@ -684,6 +685,7 @@ mod tests {
         // viewer must fall back to the instance material's baseColorFactor.
         let material_color = [0.9f32, 0.2, 0.1, 1.0];
         let scene = CompiledScene {
+            assembly_structure_errors: Vec::new(),
             source_hash: "test".to_string(),
             geometries: vec![geom],
             instances: vec![inst],
@@ -712,6 +714,7 @@ mod tests {
             },
             fit_radius: 1.0,
             statistics: SceneStatistics {
+                step_import: None,
                 nodes: 1,
                 mesh_primitives: 1,
                 unique_geometries: 1,

@@ -47,7 +47,7 @@ impl SplineAxisClosure {
 }
 
 /// Read the source-declared spline-axis closure of every spline surface entity
-/// a STEP table holds, keyed by surface entity id.
+/// a STEP table holds, keyed by surface entity id and by face definition id.
 ///
 /// This is the provenance seam: the composition layer still holds the raw STEP
 /// table (`b_spline_surface_with_knots`, `uniform_surface`,
@@ -55,9 +55,9 @@ impl SplineAxisClosure {
 /// `u_closed`/`v_closed` declaration is nameable here and nowhere downstream.
 /// The converted `Surface` value the tessellator sees has erased it.
 ///
-/// A `FaceProvenance.surface_id` (truck-topology) names the same entity id, so
-/// the composition layer can attach the closure to each face's surface by that
-/// id before the tessellator's lattice callback runs.
+/// Face entries follow the converter's parameter inversion: reversing a
+/// spline surface transposes its U/V axes. Surface entries retain the source
+/// declaration; face entries describe the converted evaluator's axes.
 pub fn spline_closure_map(
     table: &truck_stepio::r#in::Table,
 ) -> std::collections::HashMap<u64, SplineAxisClosure> {
@@ -104,6 +104,21 @@ pub fn spline_closure_map(
         {
             read(id, owned.u_closed(), owned.v_closed());
         }
+    }
+    use truck_stepio::r#in::ruststep::{ast::Name, tables::PlaceHolder};
+    for (&face_id, face) in &table.face_surface {
+        let PlaceHolder::Ref(Name::Entity(surface_id)) = &face.face_geometry else {
+            continue;
+        };
+        let Some(mut closure) = closures.get(surface_id).copied() else {
+            continue;
+        };
+        // Keep this aligned with truck-stepio's surface.invert() in the
+        // face converter, including its explicit diagnostic opt-out.
+        if !face.same_sense && std::env::var_os("TRUCK_NO_INVERT").is_none() {
+            std::mem::swap(&mut closure.u_closed, &mut closure.v_closed);
+        }
+        closures.insert(face_id, closure);
     }
     closures
 }
@@ -202,7 +217,11 @@ fn spline_lattice(surface: &Surface, closure: Option<SplineAxisClosure>) -> Cert
     };
     let u = spline_axis(Axis::U, closure.u_closed, (u0, u1));
     let v = spline_axis(Axis::V, closure.v_closed, (v0, v1));
-    CertifiedLattice { u, v }
+    CertifiedLattice {
+        u,
+        v,
+        cone_apex: None,
+    }
 }
 
 /// How many samples per axis the seam compatibility check evaluates.
@@ -324,9 +343,42 @@ fn elementary_lattice(surface: &ElementarySurface) -> CertifiedLattice {
         // entity's generatrix axis. Every axis-indexed fact is therefore
         // restated in the caller's convention, or the exact `2π` would land on
         // the wrong axis — an error the bare accessors could not express.
-        ElementarySurface::CylindricalSurface(processor)
-        | ElementarySurface::ConicalSurface(processor) => {
+        ElementarySurface::CylindricalSurface(processor) => {
             let lattice = CertifiedLattice::revolution(Axis::V, AxisPeriodStatus::NonPeriodic);
+            orient(lattice, processor.orientation())
+        }
+
+        ElementarySurface::ConicalSurface(processor) => {
+            use truck_meshalgo::prelude::InnerSpace;
+            let entity = processor.entity();
+            let axis = entity.axis();
+            let line = entity.entity_curve();
+            let a = line.0 - entity.origin();
+            let d = line.1 - line.0;
+            let radial = |x: truck_meshalgo::prelude::Vector3| x - axis * x.dot(axis);
+            let (r, dr) = (radial(a), radial(d));
+            let mut lattice = CertifiedLattice::revolution(Axis::V, AxisPeriodStatus::NonPeriodic);
+            if [r.x, r.y, r.z, dr.x, dr.y, dr.z, axis.x, axis.y, axis.z]
+                .into_iter()
+                .all(f64::is_finite)
+                && dr.magnitude2().is_finite()
+                && dr.magnitude2() > 0.0
+                && d.dot(axis).is_finite()
+                && d.dot(axis) != 0.0
+            {
+                let apex = -r.dot(dr) / dr.magnitude2();
+                // The source names a cone; reject an incompatible converted
+                // generator instead of certifying a nearby hyperboloid.
+                let error = (r + apex * dr).magnitude();
+                let scale = r.magnitude() + apex.abs() * dr.magnitude();
+                if apex.is_finite()
+                    && error.is_finite()
+                    && scale.is_finite()
+                    && error <= 64.0 * f64::EPSILON * scale
+                {
+                    lattice.cone_apex = Some((Axis::U, apex));
+                }
+            }
             orient(lattice, processor.orientation())
         }
 
@@ -870,6 +922,63 @@ mod source_closure_tests {
     use truck_geometry::prelude::{BSplineSurface, KnotVec, Point3};
     use truck_meshalgo::tessellation::domain::lattice::AxisPeriodStatus;
 
+    #[test]
+    fn spline_closure_follows_face_parameter_inversion() {
+        let table = truck_stepio::r#in::Table::from_step(
+            "ISO-10303-21; HEADER;
+            FILE_DESCRIPTION(('synthetic closure metadata'),'2;1');
+            FILE_NAME('closure.step','2026-10-04',(''),(''),'','','');
+            FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+            ENDSEC; DATA;
+            #1=CARTESIAN_POINT('',(0.,0.,0.));
+            #2=CARTESIAN_POINT('',(1.,0.,0.));
+            #3=CARTESIAN_POINT('',(0.,1.,0.));
+            #4=CARTESIAN_POINT('',(1.,1.,0.));
+            #10=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#1,#2),(#3,#4)),
+                .UNSPECIFIED.,.F.,.T.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);
+            #11=ADVANCED_FACE('',(),#10,.F.);
+            #12=ADVANCED_FACE('',(),#10,.T.);
+            ENDSEC; END-ISO-10303-21;",
+        )
+        .unwrap();
+        let map = spline_closure_map(&table);
+        let source = SplineAxisClosure {
+            u_closed: false,
+            v_closed: true,
+        };
+        assert_eq!(map.get(&10), Some(&source));
+        assert_eq!(map.get(&12), Some(&source));
+        assert_eq!(
+            map.get(&11),
+            Some(&SplineAxisClosure {
+                u_closed: true,
+                v_closed: false
+            })
+        );
+        // Check the declaration against a real converted evaluator as well:
+        // the converter transposes the closed V axis when it reverses a face.
+        use truck_meshalgo::prelude::{InnerSpace, Invertible, ParametricSurface};
+        let original = closed_v_spline();
+        let mut inverted = original.clone();
+        inverted.invert();
+        let closure = map[&11];
+        let lattice = lattice_of_with_closure(&inverted, Some(closure));
+        assert!(matches!(
+            lattice.u,
+            AxisPeriodStatus::Exact { period: 1.0, .. }
+        ));
+        assert!(matches!(lattice.v, AxisPeriodStatus::NonPeriodic));
+        let wrapped = crate::step::policy_geometry::PolicySurface::with_closure(
+            inverted,
+            crate::step::meshing_policy::MeshingPolicy::DEFAULT,
+            false,
+            Some(closure),
+        );
+        for u in [-1.75, 0.25, 2.25] {
+            assert!((wrapped.subs(u, 0.4) - original.subs(0.4, 0.25)).magnitude() < 1e-12);
+        }
+    }
+
     /// A degree-2 clamped spline over `[0,1]²` whose `v` direction is a
     /// genuinely closed strip: the last control row equals the first, and the
     /// penultimate row is the reflection `2·P0 − P1`, so position *and* first
@@ -1004,6 +1113,30 @@ mod schema_tests {
             Point3::new(2.0, 2.0, 3.0),
             Point3::new(1.0, 3.0, 3.0),
         )))
+    }
+
+    #[test]
+    fn concrete_cone_apex_certificate_preserves_axis_convention() {
+        use truck_geometry::prelude::{Line, RevolutedCurve};
+        use truck_meshalgo::prelude::Invertible;
+        let cone = RevolutedCurve::by_revolution(
+            Line(Point3::new(-0.2, 0.0, -0.2), Point3::new(1.2, 0.0, 1.2)),
+            Point3::origin(),
+            Vector3::unit_z(),
+        );
+        let mut processor = Processor::new(cone);
+        let lattice = elementary_lattice(&ElementarySurface::ConicalSurface(processor.clone()));
+        let (axis, parameter) = lattice.cone_apex.expect("concrete cone apex");
+        assert_eq!(axis, Axis::U);
+        assert!((parameter - 1.0 / 7.0).abs() < 1e-14);
+        processor.invert();
+        let inverted = elementary_lattice(&ElementarySurface::ConicalSurface(processor));
+        assert_eq!(inverted.cone_apex, Some((Axis::V, parameter)));
+        assert!(
+            CertifiedLattice::revolution(Axis::V, AxisPeriodStatus::NonPeriodic)
+                .cone_apex
+                .is_none()
+        );
     }
 
     #[test]

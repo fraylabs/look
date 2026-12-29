@@ -92,6 +92,8 @@ pub struct SourceMaterial {
 pub struct Geometry {
     pub vertices: Vec<Vertex>,
     pub source_attributes: Option<Vec<SourceVertexAttributes>>,
+    /// STEP evaluator normals, separate from the rendering normals.
+    pub surface_normals: Option<Vec<[f32; 3]>>,
     pub indices: Vec<u32>,
     pub bounds: Bounds,
     pub bounding_center: [f32; 3],
@@ -110,6 +112,8 @@ pub struct Instance {
 #[derive(Debug, Clone)]
 pub struct CompiledScene {
     pub source_hash: String,
+    /// Unresolved assembly occurrences or missing component geometry.
+    pub assembly_structure_errors: Vec<String>,
     pub geometries: Vec<Geometry>,
     pub instances: Vec<Instance>,
     pub materials: Vec<SourceMaterial>,
@@ -242,6 +246,8 @@ impl Bounds {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneStatistics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_import: Option<crate::step::StepImportStats>,
     pub nodes: u64,
     pub mesh_primitives: u64,
     pub unique_geometries: u64,
@@ -371,11 +377,11 @@ fn compile_step(
     truck_meshalgo::tessellation::diagnosis::set_document_context(Some(
         path.to_string_lossy().into_owned(),
     ));
-    let scene = crate::step::parse_step_scene(&bytes, timings)
+    let (scene, import_stats) = crate::step::parse_step_scene_with_stats(&bytes, timings)
         .with_context(|| format!("failed to load STEP scene '{}'", path.display()))?;
     timings.record("parse", parse_started.elapsed());
 
-    match scene {
+    let mut compiled = match scene {
         crate::step::StepScene::Flat((positions, indices, colors)) => compile_step_flat(
             path,
             positions,
@@ -386,6 +392,20 @@ fn compile_step(
             include_source_materials,
             timings,
         ),
+        crate::step::StepScene::IncompleteFlat((positions, indices, colors), reason) => {
+            let mut scene = compile_step_flat(
+                path,
+                positions,
+                indices,
+                colors,
+                source_hash,
+                up_axis,
+                include_source_materials,
+                timings,
+            )?;
+            scene.assembly_structure_errors.push(reason);
+            Ok(scene)
+        }
         crate::step::StepScene::Assembly(assembly) => compile_step_assembly(
             path,
             assembly,
@@ -394,7 +414,9 @@ fn compile_step(
             include_source_materials,
             timings,
         ),
-    }
+    }?;
+    compiled.statistics.step_import = Some(import_stats);
+    Ok(compiled)
 }
 
 /// The single-part STEP compile tail: one geometry, one instance, unchanged.
@@ -466,8 +488,14 @@ fn compile_step_assembly(
             .zip(normals)
             .map(|(position, normal)| Vertex { position, normal })
             .collect::<Vec<_>>();
-        let local_bounds =
-            Bounds::from_position_iter(vertices.iter().map(|vertex| vertex.position));
+        let local_bounds = if vertices.is_empty() {
+            Bounds {
+                min: [0.0; 3],
+                max: [0.0; 3],
+            }
+        } else {
+            Bounds::from_position_iter(vertices.iter().map(|vertex| vertex.position))
+        };
         let source_attributes = include_source_materials.then(|| {
             colors
                 .iter()
@@ -480,6 +508,7 @@ fn compile_step_assembly(
         });
         let (bounding_center, bounding_radius) = bounding_sphere(&vertices, &local_bounds);
         geometries.push(Geometry {
+            surface_normals: Some(definition.surface_normals),
             vertices,
             source_attributes,
             indices,
@@ -499,7 +528,10 @@ fn compile_step_assembly(
         } else {
             Mat3::IDENTITY
         };
-        bounds.include_transformed(&geometries[occurrence.definition].bounds, transform);
+        let geometry = &geometries[occurrence.definition];
+        if !geometry.indices.is_empty() {
+            bounds.include_transformed(&geometry.bounds, transform);
+        }
         instances.push(Instance {
             geometry: occurrence.definition,
             material: 0,
@@ -522,6 +554,7 @@ fn compile_step_assembly(
     timings.record("compile", compile_started.elapsed());
 
     Ok(CompiledScene {
+        assembly_structure_errors: scene.structure_errors,
         source_hash,
         geometries,
         instances,
@@ -530,6 +563,7 @@ fn compile_step_assembly(
         bounds,
         fit_radius,
         statistics: SceneStatistics {
+            step_import: None,
             nodes: scene.nodes as u64,
             mesh_primitives: instance_count,
             unique_geometries: geometry_count,
@@ -585,6 +619,7 @@ fn compile_triangle_mesh(
     // hundreds of megabytes — to fill a field nothing read.
     let (bounding_center, bounding_radius) = bounding_sphere(&mesh.vertices, &local_bounds);
     let geometry = Geometry {
+        surface_normals: None,
         vertices: mesh.vertices,
         source_attributes,
         indices: mesh.indices,
@@ -616,6 +651,7 @@ fn compile_triangle_mesh(
     timings.record("compile", compile_started.elapsed());
 
     Ok(CompiledScene {
+        assembly_structure_errors: Vec::new(),
         source_hash,
         geometries: vec![geometry],
         instances: vec![instance],
@@ -624,6 +660,7 @@ fn compile_triangle_mesh(
         bounds,
         fit_radius,
         statistics: SceneStatistics {
+            step_import: None,
             nodes: 1,
             mesh_primitives: 1,
             unique_geometries: 1,
@@ -902,6 +939,7 @@ fn compile_glb_internal(
             } else {
                 let index = geometries.len();
                 geometries.push(Geometry {
+                    surface_normals: None,
                     vertices,
                     source_attributes,
                     indices,
@@ -959,6 +997,7 @@ fn compile_glb_internal(
         .map(|geometry| geometry.vertices.len() as u64)
         .sum();
     let statistics = SceneStatistics {
+        step_import: None,
         nodes: node_count,
         mesh_primitives: source_primitives,
         unique_geometries: geometries.len() as u64,
@@ -972,6 +1011,7 @@ fn compile_glb_internal(
     };
 
     Ok(CompiledScene {
+        assembly_structure_errors: Vec::new(),
         source_hash,
         geometries,
         instances,
@@ -997,6 +1037,7 @@ fn scene_fit_radius(geometries: &[Geometry], instances: &[Instance], bounds: &Bo
     let scene_center = bounds.center();
     instances
         .iter()
+        .filter(|instance| !geometries[instance.geometry].indices.is_empty())
         .map(|instance| {
             let geometry = &geometries[instance.geometry];
             let center = instance

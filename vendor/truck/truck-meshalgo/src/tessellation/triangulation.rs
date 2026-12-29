@@ -1499,6 +1499,7 @@ where
         |_: &S| -> std::result::Result<formal::CertifiedEmbeddedTorus, &'static str> {
             Err("torus_evidence_not_provided")
         },
+        |_| None,
     )
 }
 
@@ -1532,6 +1533,7 @@ pub(super) fn cshell_tessellation_with_outcomes_and_torus<'a, C, S>(
         + Parallelizable,
     torus_of: impl Fn(&S) -> std::result::Result<formal::CertifiedEmbeddedTorus, &'static str>
         + Parallelizable,
+    inverse_retry: impl Fn(&S) -> Option<S> + Parallelizable,
 ) -> MeshedShellOutcome
 where
     C: PolylineableCurve + 'a,
@@ -1549,6 +1551,7 @@ where
         cylinder_curve_family_of,
         cone_of,
         torus_of,
+        inverse_retry,
     )
 }
 
@@ -1600,6 +1603,7 @@ where
         |_: &S| -> std::result::Result<formal::CertifiedEmbeddedTorus, &'static str> {
             Err("torus_evidence_not_provided")
         },
+        |_| None,
     )
 }
 
@@ -1624,6 +1628,83 @@ enum EstablishedEdge {
     },
 }
 
+/// Source trim chords can cross even when their exact planar BREP curves do
+/// not. Locate only proper source/source crossings; synthetic wire joins and
+/// tangent or coincident traversals have no authority to request refinement.
+fn crossed_planar_source_edges<C, S>(
+    shell: &CompressedShell<Point3, C, S>,
+    edges: &[EstablishedEdge],
+    schema_of: &impl Fn(&S) -> formal::SupportSurfaceSchema,
+) -> HashSet<usize> {
+    let mut crossed = HashSet::default();
+    let orient = |a: Point2, b: Point2, c: Point2| {
+        robust::orient2d(
+            robust::Coord { x: a.x, y: a.y },
+            robust::Coord { x: b.x, y: b.y },
+            robust::Coord { x: c.x, y: c.y },
+        )
+    };
+    for face in &shell.faces {
+        let schema = schema_of(&face.surface);
+        let Some(plane) = schema.plane() else {
+            continue;
+        };
+        let gram = plane.gram();
+        let project = |point: Point3| {
+            let delta = point - plane.origin();
+            let du = delta.dot(plane.u_axis());
+            let dv = delta.dot(plane.v_axis());
+            Point2::new(
+                (gram.g11() * du - gram.g01() * dv) / gram.determinant(),
+                (gram.g00() * dv - gram.g01() * du) / gram.determinant(),
+            )
+        };
+        // A source polyline contributes only its own segments, never the
+        // connection to another edge. Sorting by the lower x bound avoids
+        // comparing separated source chords on large planar faces.
+        let mut segments = Vec::new();
+        for edge_use in face.boundaries.iter().flatten() {
+            let Some(EstablishedEdge::Mesh(edge)) = edges.get(edge_use.index) else {
+                continue;
+            };
+            for pair in edge.curve.windows(2) {
+                let (a, b) = (project(pair[0]), project(pair[1]));
+                if [a.x, a.y, b.x, b.y].iter().all(|value| value.is_finite()) {
+                    segments.push((edge_use.index, a, b));
+                }
+            }
+        }
+        segments.sort_unstable_by(|(_, a, b), (_, c, d)| a.x.min(b.x).total_cmp(&c.x.min(d.x)));
+        for (i, &(edge_a, a, b)) in segments.iter().enumerate() {
+            for &(edge_b, c, d) in &segments[i + 1..] {
+                if c.x.min(d.x) > a.x.max(b.x) {
+                    break;
+                }
+                if c.y.min(d.y) > a.y.max(b.y) || c.y.max(d.y) < a.y.min(b.y) {
+                    continue;
+                }
+                let (ab_c, ab_d, cd_a, cd_b) = (
+                    orient(a, b, c),
+                    orient(a, b, d),
+                    orient(c, d, a),
+                    orient(c, d, b),
+                );
+                if ab_c != 0.0
+                    && ab_d != 0.0
+                    && cd_a != 0.0
+                    && cd_b != 0.0
+                    && (ab_c < 0.0) != (ab_d < 0.0)
+                    && (cd_a < 0.0) != (cd_b < 0.0)
+                {
+                    crossed.insert(edge_a);
+                    crossed.insert(edge_b);
+                }
+            }
+        }
+    }
+    crossed
+}
+
 /// The one tessellation body every entry point above funnels into.
 #[allow(clippy::too_many_arguments)]
 fn cshell_tessellation_inner<'a, C, S>(
@@ -1641,6 +1722,7 @@ fn cshell_tessellation_inner<'a, C, S>(
         + Parallelizable,
     torus_of: impl Fn(&S) -> std::result::Result<formal::CertifiedEmbeddedTorus, &'static str>
         + Parallelizable,
+    inverse_retry: impl Fn(&S) -> Option<S> + Parallelizable,
 ) -> MeshedShellOutcome
 where
     C: PolylineableCurve + 'a,
@@ -1728,7 +1810,7 @@ where
         .source_geometric_uncertainty
         .filter(|uncertainty| uncertainty.is_finite() && *uncertainty > 0.0)
         .unwrap_or(source_edge::SOURCE_INCIDENCE_TOLERANCE);
-    let tessellate_edge = |edge: &CompressedEdge<C>| {
+    let tessellate_edge_impl = |edge: &CompressedEdge<C>, sample_tol: f64| {
         let curve = &edge.curve;
         let range = curve.range_tuple();
         if edge_probe {
@@ -1808,7 +1890,7 @@ where
         range = match traversal_verdict {
             source_edge::SourceEdgeTraversal::CanonicalByEvalRange { range } => range,
             source_edge::SourceEdgeTraversal::CanonicalBySourceInterval { traversal, .. } => {
-                let poly = source_edge::sample_traversal(curve, &traversal, tol);
+                let poly = source_edge::sample_traversal(curve, &traversal, sample_tol);
                 return EstablishedEdge::Mesh(CompressedEdge {
                     vertices: edge.vertices,
                     curve: poly,
@@ -1846,7 +1928,7 @@ where
                 }
             }
         }
-        let mut poly = PolylineCurve::from_curve(curve, range, tol);
+        let mut poly = PolylineCurve::from_curve(curve, range, sample_tol);
         if poly.len() <= 2 && range.1 - range.0 > 1e-4 {
             let mut pts = Vec::new();
             const STEPS: usize = 16;
@@ -1861,10 +1943,82 @@ where
             curve: poly,
         })
     };
+    let tessellate_edge = |edge: &CompressedEdge<C>, sample_tol: f64| {
+        let mut established = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tessellate_edge_impl(edge, sample_tol)
+        }))
+        .unwrap_or(EstablishedEdge::Unresolved {
+            vertices: edge.vertices,
+            reason: "edge_tessellation_panicked",
+        });
+        if let EstablishedEdge::Mesh(meshed) = &mut established {
+            // Source traversal has already admitted endpoint incidence at this
+            // tolerance. Realize those endpoints with their shared BREP vertex
+            // rather than each curve's slightly different evaluated position.
+            // A closed carrier's arbitrary parameter seam need not coincide
+            // with the source vertex; leave that seam alone when it does not.
+            let incidence_tol = source_tolerance
+                .max(source_edge::SOURCE_INCIDENCE_TOLERANCE)
+                .max(tol);
+            if let (Some(point), Some(vertex)) = (
+                meshed.curve.first_mut(),
+                vertices.as_slice().get(edge.vertices.0),
+            ) {
+                if point.distance(*vertex) <= incidence_tol {
+                    *point = *vertex;
+                }
+            }
+            if let (Some(point), Some(vertex)) = (
+                meshed.curve.last_mut(),
+                vertices.as_slice().get(edge.vertices.1),
+            ) {
+                if point.distance(*vertex) <= incidence_tol {
+                    *point = *vertex;
+                }
+            }
+        }
+        established
+    };
     #[cfg(not(target_arch = "wasm32"))]
-    let edges: Vec<EstablishedEdge> = shell.edges.par_iter().map(tessellate_edge).collect();
+    let mut edges: Vec<EstablishedEdge> = shell
+        .edges
+        .par_iter()
+        .map(|edge| tessellate_edge(edge, tol))
+        .collect();
     #[cfg(target_arch = "wasm32")]
-    let edges: Vec<EstablishedEdge> = shell.edges.iter().map(tessellate_edge).collect();
+    let mut edges: Vec<EstablishedEdge> = shell
+        .edges
+        .iter()
+        .map(|edge| tessellate_edge(edge, tol))
+        .collect();
+    // Refine crossing trim chords at their shared source edge, before any
+    // incident face builds constraints. Sampling tolerance is independent of
+    // traversal/incidence tolerance: finer chords cannot change which source
+    // interval or BREP endpoint was admitted. The bounded passes also cover
+    // samplers whose angular policy initially dominates chord tolerance.
+    let mut sample_tolerances = vec![tol; edges.len()];
+    for _ in 0..8 {
+        let crossed = crossed_planar_source_edges(shell, &edges, &schema_of);
+        if crossed.is_empty() {
+            break;
+        }
+        let mut progressed = false;
+        for index in crossed {
+            let next_tol = (sample_tolerances[index] * 0.25).max(TOLERANCE);
+            if next_tol >= sample_tolerances[index] {
+                continue;
+            }
+            sample_tolerances[index] = next_tol;
+            let next = tessellate_edge(&shell.edges[index], next_tol);
+            if matches!(next, EstablishedEdge::Mesh(_)) {
+                edges[index] = next;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
     // Which surface in this shell does a face's own boundary actually lie on?
     //
     // A residual says the boundary and the surface it was handed are
@@ -1936,7 +2090,7 @@ where
             );
         }
     }
-    let tessellate_face = |(declared_face_index, face): (usize, &CompressedFace<S>)| {
+    let tessellate_face_impl = |(declared_face_index, face): (usize, &CompressedFace<S>)| {
         let source_face_id = face.provenance.best_id().map(SourceEntityId::get);
         let source_use_id = face.provenance.use_id.map(SourceEntityId::get);
         let periodic_rank = u8::from(face.surface.u_period().is_some())
@@ -2029,56 +2183,60 @@ where
                 &schema,
             );
         }
-        let create_boundary = |(bound_index, wire): (usize, &Vec<CompressedEdgeIndex>)| {
-            let bound = BoundId(bound_index);
-            // Each wire item becomes a tagged polyline: the curve exactly as
-            // `create_edge` produced it before, plus the synthetic source
-            // identity `(BoundId(bound_index), use_index, orientation)` that is
-            // the last cheap provenance this seam still has.
-            //
-            // A wire that references an edge with no established source
-            // traversal fails the boundary outright: dropping that edge would
-            // let the remaining samples close over the missing arc, which is
-            // exactly the invented geometry `Unresolved` exists to refuse.
-            let mut wire_iter = Vec::with_capacity(wire.len());
-            for (use_index, edge_idx) in wire.iter().enumerate() {
-                let edge = match edges.get(edge_idx.index) {
-                    Some(EstablishedEdge::Mesh(edge)) => edge,
-                    Some(EstablishedEdge::Unresolved { .. }) => {
-                        // DIAG-002: the source-edge traversal refusal witness.
-                        // The failing bound and edge use are in hand here; the
-                        // caller tolerance and the source's declared geometric
-                        // uncertainty are the operative numbers.
-                        diagnosis::record_source_edge_refusal(diagnosis::SourceEdgeWitness {
-                            source_bound: Some(bound_index),
-                            source_edge_use: Some(use_index),
-                            endpoint_residuals: None,
-                            declared_source_uncertainty: shell.source_geometric_uncertainty,
-                            effective_incidence_tolerance: None,
-                            caller_tolerance: Some(tol),
-                            carrier_closure: None,
-                        });
-                        return Err(TessellationFailureReason::EdgeTraversalUnresolved);
-                    }
-                    None => continue,
-                };
-                let curve = match edge_idx.orientation {
-                    true => edge.curve.clone(),
-                    false => edge.curve.inverse(),
-                };
-                wire_iter.push(SourcePolyline {
-                    curve,
-                    source: SourceEdgeUse {
-                        bound,
-                        index: use_index,
-                        orientation: edge_idx.orientation,
-                    },
-                });
-            }
-            PolyBoundaryPiece::try_new(surface, wire_iter.into_iter(), &sp, tol, &lattice)
-        };
-        let preboundary: std::result::Result<Vec<_>, _> =
-            boundaries.iter().enumerate().map(create_boundary).collect();
+        let create_boundary =
+            |surface: &S, (bound_index, wire): (usize, &Vec<CompressedEdgeIndex>)| {
+                let bound = BoundId(bound_index);
+                // Each wire item becomes a tagged polyline: the curve exactly as
+                // `create_edge` produced it before, plus the synthetic source
+                // identity `(BoundId(bound_index), use_index, orientation)` that is
+                // the last cheap provenance this seam still has.
+                //
+                // A wire that references an edge with no established source
+                // traversal fails the boundary outright: dropping that edge would
+                // let the remaining samples close over the missing arc, which is
+                // exactly the invented geometry `Unresolved` exists to refuse.
+                let mut wire_iter = Vec::with_capacity(wire.len());
+                for (use_index, edge_idx) in wire.iter().enumerate() {
+                    let edge = match edges.get(edge_idx.index) {
+                        Some(EstablishedEdge::Mesh(edge)) => edge,
+                        Some(EstablishedEdge::Unresolved { .. }) => {
+                            // DIAG-002: the source-edge traversal refusal witness.
+                            // The failing bound and edge use are in hand here; the
+                            // caller tolerance and the source's declared geometric
+                            // uncertainty are the operative numbers.
+                            diagnosis::record_source_edge_refusal(diagnosis::SourceEdgeWitness {
+                                source_bound: Some(bound_index),
+                                source_edge_use: Some(use_index),
+                                endpoint_residuals: None,
+                                declared_source_uncertainty: shell.source_geometric_uncertainty,
+                                effective_incidence_tolerance: None,
+                                caller_tolerance: Some(tol),
+                                carrier_closure: None,
+                            });
+                            return Err(TessellationFailureReason::EdgeTraversalUnresolved);
+                        }
+                        None => continue,
+                    };
+                    let curve = match edge_idx.orientation {
+                        true => edge.curve.clone(),
+                        false => edge.curve.inverse(),
+                    };
+                    wire_iter.push(SourcePolyline {
+                        curve,
+                        source: SourceEdgeUse {
+                            bound,
+                            index: use_index,
+                            orientation: edge_idx.orientation,
+                        },
+                    });
+                }
+                PolyBoundaryPiece::try_new(surface, wire_iter.into_iter(), &sp, tol, &lattice)
+            };
+        let preboundary: std::result::Result<Vec<_>, _> = boundaries
+            .iter()
+            .enumerate()
+            .map(|bound| create_boundary(surface, bound))
+            .collect();
         // G8: the same computation as before, with the failure kept rather than
         // flattened into an empty mesh.
         //
@@ -2717,6 +2875,35 @@ where
             }
             _ => (polygon, failure),
         };
+        // Search refinement is last and failure-only. Canonical source edge
+        // samples are reused; a healthy face is neither re-lifted nor re-meshed.
+        // Refused retries preserve the original diagnostic, and a successful
+        // retry emits no premature final failure record.
+        let (polygon, failure) = if failure
+            .as_ref()
+            .is_some_and(|f| f.reason == TessellationFailureReason::ContradictoryDualParity)
+        {
+            let _suspension = diagnosis::SinkSuspension::new();
+            let recovered = inverse_retry(surface).and_then(|retry_surface| {
+                let pieces: std::result::Result<Vec<_>, _> = boundaries
+                    .iter()
+                    .enumerate()
+                    .map(|bound| create_boundary(&retry_surface, bound))
+                    .collect();
+                let pieces = pieces.ok()?;
+                if detect_degenerate_trim(&pieces, &retry_surface).is_some() {
+                    return None;
+                }
+                let boundary = PolyBoundary::new(pieces, &retry_surface, tol, &lattice);
+                trimming_tessellation_result(&retry_surface, &boundary, tol, &lattice).ok()
+            });
+            match recovered {
+                Some(mesh) => (Some(mesh), None),
+                None => (polygon, failure),
+            }
+        } else {
+            (polygon, failure)
+        };
         PROBE_FACE_CONTEXT.with(|context| context.set((None, usize::MAX, 0)));
         // The single terminal finalizer: exactly one record per face that ends
         // this closure without a mesh. A face recovered by a formal route has
@@ -2753,6 +2940,54 @@ where
             cone_band_attempt,
             torus_band_attempt,
         )
+    };
+    // Geometry kernels can still assert in evaluators and triangulation.
+    // Refuse only the affected face, retaining its identity and its neighbors.
+    let tessellate_face = |input: (usize, &CompressedFace<S>)| match std::panic::catch_unwind(
+        std::panic::AssertUnwindSafe(|| tessellate_face_impl(input)),
+    ) {
+        Ok(result) => result,
+        Err(_) => {
+            let (_, face) = input;
+            PROBE_FACE_CONTEXT.with(|context| context.set((None, usize::MAX, 0)));
+            diagnosis::begin_face(
+                diagnosis::document_context(),
+                face.provenance.best_id().map(SourceEntityId::get),
+                face.provenance.use_id.map(SourceEntityId::get),
+                diagnosis::PeriodicAxes { u: false, v: false },
+                face.boundaries.len(),
+                face.boundaries.iter().map(Vec::len).sum(),
+                0,
+                0,
+                tol,
+                false,
+                shell.source_geometric_uncertainty,
+            );
+            let failure = diagnosis::fail(
+                TessellationFailureReason::KernelPanicked,
+                diagnosis::FailureStage::Other,
+            );
+            let (failure, record) = if diagnosis::diag_enabled() {
+                let failure = diagnosis::finalize_and_emit(failure);
+                let record = failure.diagnostic.clone();
+                (failure, Some(record))
+            } else {
+                (failure, None)
+            };
+            (
+                CompressedFace {
+                    boundaries: face.boundaries.clone(),
+                    orientation: face.orientation,
+                    surface: None,
+                    provenance: face.provenance,
+                },
+                Some(failure),
+                record,
+                None,
+                None,
+                None,
+            )
+        }
     };
     #[cfg(not(target_arch = "wasm32"))]
     let results: Vec<_> = shell
@@ -4509,6 +4744,70 @@ impl From<(Point2, Point3)> for SurfacePoint {
     }
 }
 
+/// Resolve a single cone-apex half-turn from the complete ordered source arc.
+/// Only a unique closed half-chart is eligible. Full-turn cones, arbitrary
+/// spline singularities and multiple apex half-turns keep their old lift.
+fn reconcile_cone_half_chart(
+    points: &mut Vec<SurfacePoint>,
+    tags: &mut Vec<Option<SourceEdgeUse>>,
+    lattice: &CertifiedLattice,
+) {
+    let Some((polar, apex)) = lattice.cone_apex else {
+        return;
+    };
+    let (polar_index, angular_index, period) = match polar {
+        Axis::U => (0, 1, lattice.v_generator()),
+        Axis::V => (1, 0, lattice.u_generator()),
+    };
+    let Some(period) = period.filter(|p| p.is_finite() && *p > 0.0) else {
+        return;
+    };
+    if points.len() < 4 || points[0].point.distance(points.last().unwrap().point) > TOLERANCE {
+        return;
+    }
+    let margin = 256.0 * f64::EPSILON * period;
+    let winding = (points.last().unwrap().uv[angular_index] - points[0].uv[angular_index]) / period;
+    if (winding.abs() - 1.0).abs() > 256.0 * f64::EPSILON {
+        return;
+    }
+    let shift = -winding.round() * period;
+    let apex_margin = 256.0 * f64::EPSILON * apex.abs().max(1.0);
+    let transitions: Vec<_> = points
+        .windows(2)
+        .enumerate()
+        .filter_map(|(i, pair)| {
+            let leaves_apex = (pair[0].uv[polar_index] - apex).abs() <= apex_margin
+                && (pair[1].uv[polar_index] - apex).abs() > apex_margin;
+            let jump = (pair[1].uv[angular_index] - pair[0].uv[angular_index]).abs();
+            (leaves_apex && (jump - period * 0.5).abs() <= margin).then_some(i + 1)
+        })
+        .collect();
+    if transitions.len() != 1 {
+        return;
+    }
+    let index = transitions[0];
+    let mut candidate = points.clone();
+    for point in &mut candidate[index..] {
+        point.uv[angular_index] += shift;
+    }
+    let (lo, hi) = candidate
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p.uv[angular_index]), hi.max(p.uv[angular_index]))
+        });
+    if hi - lo > period * 0.5 + margin {
+        return;
+    }
+    // The two representatives at the certified apex have the same world point.
+    // The bridge has no source-edge contributor; every original tag is retained.
+    let mut bridge = candidate[index - 1];
+    bridge.uv[angular_index] = candidate[index].uv[angular_index];
+    candidate.insert(index, bridge);
+    let source = tags[index - 1].take();
+    tags.insert(index, source);
+    *points = candidate;
+}
+
 /// Reconciles a UV step entering or leaving a detected collapsed direction.
 ///
 /// A small derivative only proposes a chart substitution. The candidate UV
@@ -4594,6 +4893,44 @@ fn untagged_sources(point_count: usize) -> Vec<SegmentSources> {
 #[derive(Debug, Default, Clone)]
 struct PolyBoundaryPiece(Vec<SurfacePoint>, Vec<SegmentSources>);
 
+/// Identifies a source point at a representation-certified sphere pole.
+/// The projection's polar parameter can carry inverse-trigonometric roundoff;
+/// the evidence is incidence with the primitive's exact pole image, measured
+/// at floating-point conditioning, never at the meshing tolerance.
+fn source_sphere_pole_uv<S: PreMeshableSurface>(
+    surface: &S,
+    point: Point3,
+    uv: Point2,
+    lattice: &CertifiedLattice,
+    ctx: &ToleranceCtx,
+) -> Option<(Axis, Point2)> {
+    let collapse = lattice.certified_collapse()?;
+    if collapse.witness != CollapseWitness::ExactSpherePole {
+        return None;
+    }
+    let (urange, vrange) = surface.try_range_tuple();
+    let (polar, range) = match collapse.polar {
+        Axis::U if lattice.v_generator().is_some() => (uv.x, urange?),
+        Axis::V if lattice.u_generator().is_some() => (uv.y, vrange?),
+        _ => return None,
+    };
+    for bound in [range.0, range.1] {
+        if !ctx.is_small_ratio(polar - bound) {
+            continue;
+        }
+        let pole_uv = match collapse.polar {
+            Axis::U => Point2::new(bound, uv.y),
+            Axis::V => Point2::new(uv.x, bound),
+        };
+        let pole = surface.subs(pole_uv.x, pole_uv.y);
+        let scale = point.to_vec().magnitude().max(pole.to_vec().magnitude());
+        if scale.is_finite() && pole.distance(point) <= validity::fp_rank_tolerance(scale) {
+            return Some((collapse.polar, pole_uv));
+        }
+    }
+    None
+}
+
 impl PolyBoundaryPiece {
     /// A piece whose segments carry no source attribution.
     ///
@@ -4627,30 +4964,16 @@ impl PolyBoundaryPiece {
         // assembly -- or one piece that the lift doubles. This separates them.
         let mut piece_lengths: Vec<usize> = Vec::new();
         // The flattened 3D samples, and the source edge use each one came from.
-        // A point inside a straight edge's N=8 expansion belongs to that edge;
-        // a lift-refinement midpoint inherits its parent sample's source; a
-        // degenerate-periodic reconstruction belongs to nothing.
+        // These are the shell's shared edge samples, without face-local
+        // subdivision. A degenerate-periodic reconstruction belongs to nothing.
         let mut bdry3d: Vec<Point3> = Vec::new();
         let mut source_tags: Vec<Option<SourceEdgeUse>> = Vec::new();
         for poly_edge in wire {
             piece_lengths.push(poly_edge.curve.len());
             let source = poly_edge.source;
-            if poly_edge.curve.len() == 2 {
-                let p0 = poly_edge.curve[0];
-                let p1 = poly_edge.curve[1];
-                let mut pts = Vec::new();
-                const N: usize = 8;
-                for i in 0..N {
-                    let frac = i as f64 / N as f64;
-                    pts.push(p0 + (p1 - p0) * frac);
-                }
-                bdry3d.extend(pts);
-                source_tags.extend(std::iter::repeat_n(Some(source), N));
-            } else {
-                let n = poly_edge.curve.len().saturating_sub(1);
-                bdry3d.extend(poly_edge.curve.into_iter().take(n));
-                source_tags.extend(std::iter::repeat_n(Some(source), n));
-            }
+            let n = poly_edge.curve.len().saturating_sub(1);
+            bdry3d.extend(poly_edge.curve.into_iter().take(n));
+            source_tags.extend(std::iter::repeat_n(Some(source), n));
         }
         // A wire that contributed no points cannot bound a face. This
         // constructor is already fallible, so say so rather than closing the
@@ -4737,10 +5060,35 @@ impl PolyBoundaryPiece {
         let mut first_failed_point: Option<Point3> = None;
         let mut previous: Option<(f64, f64)> = None;
         let mut previous_pt: Option<Point3> = None;
+        // A closed wire may start at a pole. Its closing source segment still
+        // supplies the incoming longitude: seed the lift from its last regular
+        // sample rather than from the pole projector's arbitrary coordinate.
+        if lattice
+            .certified_collapse()
+            .is_some_and(|collapse| collapse.witness == CollapseWitness::ExactSpherePole)
+        {
+            if let Some(first_uv) = sp(surface, bdry3d[0], None) {
+                if source_sphere_pole_uv(surface, bdry3d[0], Point2::from(first_uv), lattice, &ctx)
+                    .is_some()
+                {
+                    for &point in bdry3d.iter().rev() {
+                        let Some(uv) = sp(surface, point, None) else {
+                            continue;
+                        };
+                        if source_sphere_pole_uv(surface, point, Point2::from(uv), lattice, &ctx)
+                            .is_none()
+                        {
+                            previous = Some(uv);
+                            previous_pt = Some(point);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         let mut vec: Vec<SurfacePoint> = Vec::with_capacity(bdry3d.len());
         // The source use each lifted point belongs to, parallel to `vec`. A
-        // lift-refinement midpoint inherits the parent sample's source; the
-        // degenerate-periodic reconstruction clears every entry. Only the
+        // lift-refinement midpoint inherits the parent sample's source. Only the
         // final segment provenance is derived from this; the tags themselves
         // are not retained.
         let mut lifted_tags: Vec<Option<SourceEdgeUse>> = Vec::with_capacity(bdry3d.len());
@@ -4892,6 +5240,20 @@ impl PolyBoundaryPiece {
                         }
                     }
                 };
+                // A certified source pole has no longitude. Normalize its
+                // polar coordinate from the primitive image and retain the
+                // incoming longitude before selecting the outgoing deck.
+                if let Some((polar_axis, mut pole_uv)) =
+                    source_sphere_pole_uv(surface, pt, Point2::new(u, v), lattice, &ctx)
+                {
+                    if let Some((u0, v0)) = previous {
+                        match polar_axis {
+                            Axis::U => pole_uv.y = v0,
+                            Axis::V => pole_uv.x = u0,
+                        }
+                    }
+                    (u, v) = (pole_uv.x, pole_uv.y);
+                }
                 // A nearest point is not an incidence.
                 //
                 // `search_nearest_parameter` answers whether or not the query
@@ -5179,8 +5541,14 @@ impl PolyBoundaryPiece {
                         }
                     }
                 }
-                vec.push((Point2::new(u, v), pt).into());
-                lifted_tags.push(tag);
+                // Bisection points disambiguate the lift; they are not samples
+                // of the shared BREP edge. Emitting them would independently
+                // split this face's boundary and leave a T-junction on its
+                // neighbour (and a chord midpoint need not lie on the curve).
+                if !synthetic {
+                    vec.push((Point2::new(u, v), pt).into());
+                    lifted_tags.push(tag);
+                }
                 previous = Some((u, v));
                 previous_pt = Some(pt);
             }
@@ -5309,42 +5677,7 @@ impl PolyBoundaryPiece {
             });
             return Err(TessellationFailureReason::BoundaryProjectionFailed);
         }
-        if (bdry3d.len() <= 2 || bdry3d[0].distance(bdry3d[bdry3d.len() - 1]) < 1e-4)
-            && piece_lengths.iter().all(|&l| l <= 2)
-        {
-            if let Some(up) = lattice.declared_u_period() {
-                let p0 = bdry3d[0];
-                if let Some((u0, v0)) = sp(surface, p0, None) {
-                    let mut dense = Vec::new();
-                    const STEPS: usize = 16;
-                    for i in 0..=STEPS {
-                        let frac = i as f64 / STEPS as f64;
-                        let u = u0 + frac * up;
-                        let pt = surface.subs(u, v0);
-                        dense.push((Point2::new(u, v0), pt).into());
-                    }
-                    vec = dense;
-                    // The reconstruction's samples are synthesized from the
-                    // surface, not lifted from source trim: no source edge use
-                    // describes them, so every provenance tag is cleared.
-                    lifted_tags = vec![None; vec.len()];
-                }
-            } else if let Some(vp) = lattice.declared_v_period() {
-                let p0 = bdry3d[0];
-                if let Some((u0, v0)) = sp(surface, p0, None) {
-                    let mut dense = Vec::new();
-                    const STEPS: usize = 16;
-                    for i in 0..=STEPS {
-                        let frac = i as f64 / STEPS as f64;
-                        let v = v0 + frac * vp;
-                        let pt = surface.subs(u0, v);
-                        dense.push((Point2::new(u0, v), pt).into());
-                    }
-                    vec = dense;
-                    lifted_tags = vec![None; vec.len()];
-                }
-            }
-        }
+        reconcile_cone_half_chart(&mut vec, &mut lifted_tags, lattice);
         let grav = vec.iter().fold(Point2::origin(), |g, p| g + p.uv.to_vec()) / vec.len() as f64;
         let mut quot_u = 0.0;
         let mut quot_v = 0.0;
@@ -9541,6 +9874,8 @@ fn spans_original_endpoints(
 /// opposite of what a typed outcome is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub enum TessellationFailureReason {
+    /// A geometry evaluator or tessellation routine panicked on this face.
+    KernelPanicked,
     /// No lifted boundary could be built, for a reason the lift does not name.
     ///
     /// Retained as the residual bucket now that the lift reports its own
@@ -9808,6 +10143,7 @@ where
             surface,
             polyboundary,
             tol,
+            lattice,
             &mut roles,
             &support_uvs,
         );
@@ -10031,6 +10367,7 @@ fn insert_surface(
     surface: impl PreMeshableSurface,
     polyline: &PolyBoundary,
     tol: f64,
+    lattice: &CertifiedLattice,
     roles: &mut ConstraintRoles,
     extra_supports: &[Point2],
 ) -> (usize, usize) {
@@ -10058,7 +10395,93 @@ fn insert_surface(
         .map(std::ops::Deref::deref)
         .collect();
     let range = ((bdb.min()[0], bdb.max()[0]), (bdb.min()[1], bdb.max()[1]));
-    let (udiv, vdiv) = surface.parameter_division(range, tol);
+    let (mut udiv, mut vdiv) = surface.parameter_division(range, tol);
+    // This support construction is for rectangular periodic strips. Curved
+    // end trims can project to varying transverse coordinates; using those
+    // as rows wires chords between source-cap samples and can manufacture
+    // planar cap triangles. Keep their existing division policy instead.
+    let rectangular_strip = polyline
+        .0
+        .iter()
+        .flat_map(|loop_| loop_.points.iter())
+        .all(|point| {
+            (point.uv.x - range.0 .0).abs() <= 1.0e-6
+                || (point.uv.x - range.0 .1).abs() <= 1.0e-6
+                || (point.uv.y - range.1 .0).abs() <= 1.0e-6
+                || (point.uv.y - range.1 .1).abs() <= 1.0e-6
+        });
+    // A periodic strip needs interior rows in its transverse direction.
+    // A flat generatrix supplies only the two trim endpoints; angular grid
+    // samples then lie on source trims that cannot be split locally. Broad
+    // CDT triangles can span a cylinder's diameter and overlap triangles from
+    // an adjoining chart. Reuse the transverse coordinates already sampled
+    // on the shell boundary as interior support rows, preserving every shared
+    // edge sample. A midpoint also supplies support when no interior source
+    // coordinate exists.
+    for (axis, div, transverse_periodic) in [
+        (0, &mut udiv, surface.v_period().is_some()),
+        (1, &mut vdiv, surface.u_period().is_some()),
+    ] {
+        if transverse_periodic
+            && rectangular_strip
+            && div.len() == 2
+            && polyline
+                .0
+                .iter()
+                .any(|loop_| loop_.source_uses.iter().any(|uses| !uses.is_empty()))
+        {
+            let lo = div[0].min(div[1]);
+            let hi = div[0].max(div[1]);
+            div.extend(
+                polyline
+                    .0
+                    .iter()
+                    .flat_map(|loop_| loop_.points.iter())
+                    .map(|point| point.uv[axis])
+                    .filter(|&value| value.is_finite() && value > lo && value < hi),
+            );
+            let midpoint = lo * 0.5 + hi * 0.5;
+            if midpoint.is_finite() && midpoint > lo && midpoint < hi {
+                div.push(midpoint);
+            }
+            div.sort_by(f64::total_cmp);
+            div.dedup();
+        }
+    }
+    // A coarse periodic grid can connect an interior point to both copies of
+    // the seam along the same physical chord. After identifying the copies,
+    // that chord has four incident triangles. Split half-period sampling spans
+    // before inserting the grid, without adding or moving shared wire samples.
+    // Source-certified NURBS periods live in the lattice even when the native
+    // evaluator has no period accessor. Use that same evidence as the chart.
+    // Two passes also split a full-period span into quarters. Longer spans are
+    // left to the chart machinery; they are not evidence of a single orbit.
+    for (division, period) in [
+        (&mut udiv, lattice.declared_u_period()),
+        (&mut vdiv, lattice.declared_v_period()),
+    ] {
+        let Some(period) = period.filter(|p| p.is_finite() && *p > 0.0) else {
+            continue;
+        };
+        let margin = 64.0 * f64::EPSILON * period;
+        for _ in 0..2 {
+            let supports: Vec<_> = division
+                .windows(2)
+                .filter_map(|span| {
+                    let gap = span[1] - span[0];
+                    if gap.is_finite() && gap >= period * 0.5 - margin && gap <= period + margin {
+                        let midpoint = span[0] * 0.5 + span[1] * 0.5;
+                        (midpoint > span[0] && midpoint < span[1]).then_some(midpoint)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            division.extend(supports);
+            division.sort_by(f64::total_cmp);
+            division.dedup();
+        }
+    }
     let insert_res: Vec<Vec<Option<_>>> = udiv
         .iter()
         .copied()
@@ -11247,6 +11670,21 @@ impl CollapsedPeriodicBoundaryPair {
             .map(|p| if is_v { p.uv.x } else { p.uv.y })
             .sum::<f64>()
             / loop0.len() as f64;
+
+        // An apex cap is bounded by one latitude orbit. A cone annulus with
+        // an explicit source seam also spans a period, but its two latitudes
+        // already bound a complete chart cell. Closing that cell to an apex
+        // invents material and emits overlapping triangles at the seam.
+        let bounds: BoundingBox<Point3> = loop0.iter().map(|p| p.point).collect();
+        let Ok(ctx) = ToleranceCtx::new(bounds.diameter(), TOLERANCE, TOLERANCE, TOLERANCE) else {
+            return None;
+        };
+        if loop0.iter().any(|p| {
+            let radial = if is_v { p.uv.x } else { p.uv.y };
+            !ctx.value.is_small_ratio(radial - base_r)
+        }) {
+            return None;
+        }
 
         // 3. Analytically compute exact apex parameter where angular orbit collapses in 3D.
         use cgmath::InnerSpace;
@@ -15651,6 +16089,22 @@ mod sphere_pole_recovery_tests {
         index: usize,
         orientation: bool,
     ) -> SourcePolyline {
+        // Shared-edge sampling owns the great-circle subdivisions. Boundary
+        // lifting must not invent its own chord points for either incident face.
+        let pts = if pts.len() == 2 {
+            let a = pts[0].to_vec().normalize();
+            let b = pts[1].to_vec().normalize();
+            let angle = a.dot(b).clamp(-1.0, 1.0).acos();
+            (0..=8)
+                .map(|i| {
+                    let t = i as f64 / 8.0;
+                    let v = (a * ((1.0 - t) * angle).sin() + b * (t * angle).sin()) / angle.sin();
+                    Point3::from_vec(v * R)
+                })
+                .collect()
+        } else {
+            pts
+        };
         SourcePolyline {
             curve: PolylineCurve(pts),
             source: use_(bound, index, orientation),
@@ -15674,7 +16128,7 @@ mod sphere_pole_recovery_tests {
             wire_edge(vec![a, mid0, p], 0, 0, true),
             // meridian v = 3.3, P -> B; the pole is the polyline's first point.
             wire_edge(vec![p, mid1, b], 0, 1, true),
-            // great circle B -> A, expanded to a chord by `try_new`.
+            // Shared samples of the great circle B -> A.
             wire_edge(vec![b, a], 0, 2, true),
         ]
     }
@@ -17072,7 +17526,7 @@ mod diag002_contract_tests {
             diagnosis::reject(
                 TessellationFailureReason::RejectedDegenerate,
                 diagnosis::FailureStage::ValidityClassification,
-                crate::tessellation::validity::FaceValidityCertificate::all_bounds_collapsed(0),
+                FaceValidityCertificate::all_bounds_collapsed(0),
             )
         });
 
@@ -17347,5 +17801,971 @@ mod diag002_contract_tests {
         );
         std::env::remove_var("TRUCK_FACE_DIAG");
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod shared_sample_conformity_tests {
+    use super::*;
+    use std::f64::consts::PI;
+    use truck_geometry::prelude::{Cylinder, Line, Plane, RevolutedCurve};
+
+    /// A valid cylinder carrier whose coarse division crosses half a period.
+    /// The shared wire already has fine circle samples; interior sampling must
+    /// not identify the chords on the two sides of its periodic seam.
+    #[derive(Clone, Copy)]
+    struct CoarsePeriodicCylinder(Cylinder);
+
+    impl ParametricSurface for CoarsePeriodicCylinder {
+        type Point = Point3;
+        type Vector = Vector3;
+        fn subs(&self, u: f64, v: f64) -> Point3 {
+            self.0.subs(u, v)
+        }
+        fn uder(&self, u: f64, v: f64) -> Vector3 {
+            self.0.uder(u, v)
+        }
+        fn vder(&self, u: f64, v: f64) -> Vector3 {
+            self.0.vder(u, v)
+        }
+        fn uuder(&self, u: f64, v: f64) -> Vector3 {
+            self.0.uuder(u, v)
+        }
+        fn uvder(&self, u: f64, v: f64) -> Vector3 {
+            self.0.uvder(u, v)
+        }
+        fn vvder(&self, u: f64, v: f64) -> Vector3 {
+            self.0.vvder(u, v)
+        }
+        fn der_mn(&self, m: usize, n: usize, u: f64, v: f64) -> Vector3 {
+            self.0.der_mn(m, n, u, v)
+        }
+        // Like a source-certified NURBS, the evaluator itself advertises no period.
+    }
+    impl ParametricSurface3D for CoarsePeriodicCylinder {}
+    impl ParameterDivision2D for CoarsePeriodicCylinder {
+        fn parameter_division(
+            &self,
+            ((u0, u1), (v0, v1)): ((f64, f64), (f64, f64)),
+            _: f64,
+        ) -> (Vec<f64>, Vec<f64>) {
+            (vec![u0, (u0 + u1) * 0.5, u1], vec![v0, (v0 + v1) * 0.5, v1])
+        }
+    }
+
+    /// Exact inverse separates the chart transition from numerical cone inversion.
+    #[derive(Clone)]
+    struct ExactCone(RevolutedCurve<Line<Point3>>);
+    impl ParametricSurface for ExactCone {
+        type Point = Point3;
+        type Vector = Vector3;
+        fn subs(&self, u: f64, v: f64) -> Point3 {
+            self.0.subs(u, v)
+        }
+        fn uder(&self, u: f64, v: f64) -> Vector3 {
+            self.0.uder(u, v)
+        }
+        fn vder(&self, u: f64, v: f64) -> Vector3 {
+            self.0.vder(u, v)
+        }
+        fn uuder(&self, u: f64, v: f64) -> Vector3 {
+            self.0.uuder(u, v)
+        }
+        fn uvder(&self, u: f64, v: f64) -> Vector3 {
+            self.0.uvder(u, v)
+        }
+        fn vvder(&self, u: f64, v: f64) -> Vector3 {
+            self.0.vvder(u, v)
+        }
+        fn der_mn(&self, m: usize, n: usize, u: f64, v: f64) -> Vector3 {
+            self.0.der_mn(m, n, u, v)
+        }
+        fn v_period(&self) -> Option<f64> {
+            Some(2.0 * PI)
+        }
+    }
+
+    impl ParametricSurface3D for ExactCone {}
+    impl Invertible for ExactCone {
+        fn invert(&mut self) {
+            self.0.invert();
+        }
+        fn inverse(&self) -> Self {
+            Self(self.0.inverse())
+        }
+    }
+    impl ParameterDivision2D for ExactCone {
+        fn parameter_division(
+            &self,
+            range: ((f64, f64), (f64, f64)),
+            tol: f64,
+        ) -> (Vec<f64>, Vec<f64>) {
+            self.0.parameter_division(range, tol)
+        }
+    }
+    impl SearchNearestParameter<D2> for ExactCone {
+        type Point = Point3;
+        fn search_nearest_parameter<H: Into<SPHint2D>>(
+            &self,
+            point: Point3,
+            hint: H,
+            _: usize,
+        ) -> Option<(f64, f64)> {
+            let u = (point.z + 0.2) / 1.4;
+            let v = if point.x.hypot(point.y) < 1e-9 {
+                match hint.into() {
+                    SPHint2D::Parameter(_, v) => v,
+                    _ => 0.0,
+                }
+            } else {
+                point.y.atan2(point.x) * self.0.axis().z
+            };
+            Some((u, v))
+        }
+    }
+    impl SearchParameter<D2> for ExactCone {
+        type Point = Point3;
+        fn search_parameter<H: Into<SPHint2D>>(
+            &self,
+            point: Point3,
+            hint: H,
+            trials: usize,
+        ) -> Option<(f64, f64)> {
+            let uv = self.search_nearest_parameter(point, hint, trials)?;
+            (self.subs(uv.0, uv.1).distance(point) < 1e-6).then_some(uv)
+        }
+    }
+    #[test]
+    fn half_cone_apex_chart_retains_every_source_circle_segment() {
+        let cone = ExactCone(RevolutedCurve::by_revolution(
+            Line(Point3::new(-0.2, 0.0, -0.2), Point3::new(1.2, 0.0, 1.2)),
+            Point3::origin(),
+            Vector3::unit_z(),
+        ));
+        let apex = 1.0 / 7.0;
+        for phase in [-1e-12, -1e-15, 0.0, 1e-15, 1e-12, PI * 0.2, PI * 0.8] {
+            let mut edges = Vec::new();
+            edges.push(
+                (0..=16)
+                    .map(|i| cone.subs(1.0 - (1.0 - apex) * i as f64 / 16.0, -PI + phase))
+                    .collect::<Vec<_>>(),
+            );
+            edges.push(
+                (0..=16)
+                    .map(|i| cone.subs(apex + (1.0 - apex) * i as f64 / 16.0, phase))
+                    .collect::<Vec<_>>(),
+            );
+            edges.push(
+                (0..=16)
+                    .map(|i| cone.subs(1.0, PI * i as f64 / 16.0 + phase))
+                    .collect::<Vec<_>>(),
+            );
+            // Source-edge endpoints are shared exactly, including the arbitrary apex angle.
+            let tip = Point3::origin();
+            edges[0][16] = tip;
+            edges[1][0] = tip;
+            edges[2][0] = edges[1][16];
+            edges[2][16] = edges[0][0];
+            for reversed in [false, true] {
+                for inverted in [false, true] {
+                    let mut edges = edges.clone();
+                    if reversed {
+                        edges.reverse();
+                        for edge in &mut edges {
+                            edge.reverse();
+                        }
+                    }
+                    let mut processed =
+                        truck_geometry::prelude::Processor::<_, Matrix4>::new(cone.clone());
+                    let mut lattice =
+                        CertifiedLattice::revolution(Axis::V, AxisPeriodStatus::NonPeriodic);
+                    lattice.cone_apex = Some((Axis::U, apex));
+                    if inverted {
+                        processed.invert();
+                        lattice = lattice.swapped();
+                    }
+                    let wire = edges
+                        .iter()
+                        .enumerate()
+                        .map(|(index, points)| SourcePolyline {
+                            curve: PolylineCurve::from(points.clone()),
+                            source: SourceEdgeUse {
+                                bound: BoundId(0),
+                                index,
+                                orientation: true,
+                            },
+                        });
+                    let piece = PolyBoundaryPiece::try_new(
+                        &processed,
+                        wire,
+                        by_search_nearest_parameter,
+                        0.02,
+                        &lattice,
+                    )
+                    .expect("a valid half cone lifts");
+                    for (source_index, edge) in edges.iter().enumerate() {
+                        for source in edge.windows(2) {
+                            assert!(
+                                piece.0.windows(2).enumerate().any(|(i, pair)| {
+                                    pair[0].point.distance(source[0]) < 1e-9
+                                        && pair[1].point.distance(source[1]) < 1e-9
+                                        && piece.1[i].iter().any(|tag| tag.index == source_index)
+                                }),
+                                "each physical source segment keeps its contributor"
+                            );
+                        }
+                    }
+                    let boundary = PolyBoundary::new(vec![piece], &processed, 0.02, &lattice);
+                    let mesh = trimming_tessellation_result(&processed, &boundary, 0.02, &lattice)
+                        .expect("a valid half cone tessellates");
+                    for source in edges.iter().flat_map(|edge| edge.windows(2)) {
+                        let present = mesh.tri_faces().iter().any(|tri| {
+                            (0..3).any(|i| {
+                                let a = mesh.positions()[tri[i].pos];
+                                let b = mesh.positions()[tri[(i + 1) % 3].pos];
+                                (a.distance(source[0]) < 1e-9 && b.distance(source[1]) < 1e-9)
+                                    || (b.distance(source[0]) < 1e-9
+                                        && a.distance(source[1]) < 1e-9)
+                            })
+                        });
+                        assert!(present,"every supplied segment must survive phase={phase} reversed={reversed} inverted={inverted}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cone_half_chart_preserves_full_turn_and_uncertified_lifts() {
+        let cone = ExactCone(RevolutedCurve::by_revolution(
+            Line(Point3::new(-0.2, 0.0, -0.2), Point3::new(1.2, 0.0, 1.2)),
+            Point3::origin(),
+            Vector3::unit_z(),
+        ));
+        let apex = 1.0 / 7.0;
+        let mut lattice = CertifiedLattice::revolution(Axis::V, AxisPeriodStatus::NonPeriodic);
+        lattice.cone_apex = Some((Axis::U, apex));
+        let mut points = vec![
+            SurfacePoint::from((Point2::new(1.0, 0.0), cone.subs(1.0, 0.0))),
+            SurfacePoint::from((Point2::new(apex, 0.0), Point3::origin())),
+        ];
+        for i in 0..=16 {
+            let v = 2.0 * PI * i as f64 / 16.0;
+            points.push((Point2::new(1.0, v), cone.subs(1.0, v)).into());
+        }
+        let old = points.clone();
+        let mut tags = vec![None; points.len()];
+        reconcile_cone_half_chart(&mut points, &mut tags, &lattice);
+        assert_eq!(points.len(), old.len());
+        assert!(points
+            .iter()
+            .zip(&old)
+            .all(|(a, b)| a.uv == b.uv && a.point == b.point));
+        // Two apex departures do not select a unique source half-chart.
+        points = vec![
+            (Point2::new(1.0, PI), cone.subs(1.0, PI)).into(),
+            (Point2::new(apex, PI), Point3::origin()).into(),
+            (Point2::new(1.0, 2.0 * PI), cone.subs(1.0, 0.0)).into(),
+            (Point2::new(apex, 2.0 * PI), Point3::origin()).into(),
+            (Point2::new(1.0, 3.0 * PI), cone.subs(1.0, PI)).into(),
+        ];
+        let old = points.clone();
+        let mut tags = vec![None; points.len()];
+        reconcile_cone_half_chart(&mut points, &mut tags, &lattice);
+        assert_eq!(points.len(), old.len());
+        assert!(points
+            .iter()
+            .zip(&old)
+            .all(|(a, b)| a.uv == b.uv && a.point == b.point));
+        // A similar-looking collapsed periodic spline has no cone certificate.
+        points = vec![
+            (Point2::new(1.0, PI), cone.subs(1.0, PI)).into(),
+            (Point2::new(apex, PI), Point3::origin()).into(),
+            (Point2::new(1.0, 2.0 * PI), cone.subs(1.0, 0.0)).into(),
+            (Point2::new(1.0, 3.0 * PI), cone.subs(1.0, PI)).into(),
+        ];
+        let old = points.clone();
+        let mut tags = vec![None; points.len()];
+        lattice.cone_apex = None;
+        reconcile_cone_half_chart(&mut points, &mut tags, &lattice);
+        assert!(points.iter().zip(&old).all(|(a, b)| a.uv == b.uv));
+    }
+
+    #[test]
+    fn full_period_coarse_grid_has_no_four_incident_seam_edge() {
+        let surface = CoarsePeriodicCylinder(
+            Cylinder::new(Point3::origin(), 1.0)
+                .expect("valid test cylinder")
+                .value,
+        );
+        let mut points = Vec::new();
+        for side in 0..4 {
+            for i in 0..16 {
+                let t = i as f64 / 16.0;
+                let uv = match side {
+                    0 => Point2::new(-PI + 2.0 * PI * t, -1.0),
+                    1 => Point2::new(PI, -1.0 + 2.0 * t),
+                    2 => Point2::new(PI - 2.0 * PI * t, 1.0),
+                    _ => Point2::new(-PI, 1.0 - 2.0 * t),
+                };
+                // Both uses of the shared seam retain the same source samples.
+                let world_u = if uv.x == -PI { PI } else { uv.x };
+                points.push(SurfacePoint::from((uv, surface.subs(world_u, uv.y))));
+            }
+        }
+        let sources: Vec<_> = (0..points.len())
+            .map(|i| {
+                vec![SourceEdgeUse {
+                    bound: BoundId(0),
+                    index: if i / 16 == 3 { 1 } else { i / 16 },
+                    orientation: i < 48,
+                }]
+            })
+            .collect();
+        let boundary = PolyBoundary(vec![BoundaryLoop::new(
+            points.clone(),
+            vec![SegmentOrigin::Source; points.len()],
+            sources,
+        )]);
+        let lattice = CertifiedLattice::revolution(Axis::U, AxisPeriodStatus::NonPeriodic);
+        let mesh = trimming_tessellation_result(&surface, &boundary, 2.0, &lattice)
+            .expect("the cylinder chart tessellates");
+        let mut unique: Vec<Point3> = Vec::new();
+        let ids: Vec<_> = mesh
+            .positions()
+            .iter()
+            .map(|p| {
+                if let Some(i) = unique.iter().position(|q| p.distance(*q) < 1.0e-10) {
+                    i
+                } else {
+                    unique.push(*p);
+                    unique.len() - 1
+                }
+            })
+            .collect();
+        let mut edges = std::collections::HashMap::new();
+        for tri in mesh.tri_faces() {
+            let tri = tri.map(|v| ids[v.pos]);
+            for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                *edges.entry((a.min(b), a.max(b))).or_insert(0usize) += 1;
+            }
+        }
+        assert!(
+            edges.values().all(|&n| n <= 2),
+            "periodic seam chords must not have four incident triangles"
+        );
+        for sample in points {
+            assert!(
+                mesh.positions()
+                    .iter()
+                    .any(|p| p.distance(sample.point) < 1.0e-10),
+                "interior support must preserve every shared wire sample"
+            );
+        }
+    }
+
+    #[test]
+    fn short_periodic_strip_preserves_its_source_wire() {
+        let cylinder = Cylinder::new(Point3::origin(), 1.0)
+            .expect("valid cylinder radius")
+            .value;
+        let corners = [
+            Point2::new(0.0, 0.0),
+            Point2::new(0.02, 0.0),
+            Point2::new(0.02, 1.0),
+            Point2::new(0.0, 1.0),
+        ];
+        let points: Vec<Point3> = corners.iter().map(|uv| cylinder.subs(uv.x, uv.y)).collect();
+        let wire = (0..4).map(|index| SourcePolyline {
+            curve: PolylineCurve::from(vec![points[index], points[(index + 1) % 4]]),
+            source: SourceEdgeUse {
+                bound: BoundId(0),
+                index,
+                orientation: true,
+            },
+        });
+        let lattice = CertifiedLattice::revolution(Axis::U, AxisPeriodStatus::NonPeriodic);
+        let piece =
+            PolyBoundaryPiece::try_new(&cylinder, wire, by_search_nearest_parameter, 0.1, &lattice)
+                .expect("a narrow cylinder strip lifts"); // H-1: test fixture
+        assert_eq!(
+            piece.0.len(),
+            5,
+            "a closed four-edge source wire is not a full orbit"
+        );
+        for (sample, &point) in piece.0.iter().zip(points.iter().cycle()) {
+            assert_eq!(
+                sample.point, point,
+                "source trim samples survive without reconstruction"
+            );
+        }
+        let umin = piece
+            .0
+            .iter()
+            .map(|sample| sample.uv.x)
+            .fold(f64::INFINITY, f64::min);
+        let umax = piece
+            .0
+            .iter()
+            .map(|sample| sample.uv.x)
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            umax - umin <= 0.020001,
+            "the strip must not expand to an entire period"
+        );
+        assert!(
+            piece.1.iter().all(|sources| !sources.is_empty()),
+            "source edge provenance must survive"
+        );
+        let boundary = PolyBoundary::new(vec![piece], &cylinder, 0.1, &lattice);
+        let mesh = trimming_tessellation_result(&cylinder, &boundary, 0.1, &lattice)
+            .expect("the narrow source strip meshes"); // H-1: test fixture
+        assert!(!mesh.faces().is_empty());
+        assert!(
+            mesh.positions().iter().all(|point| point.x > 0.999),
+            "the mesh stays within the source strip"
+        );
+    }
+
+    #[test]
+    fn thin_phase_offset_annulus_shares_refined_trim_samples() {
+        use crate::prelude::{OptimizingFilter, Topology};
+        use truck_modeling::{builder, Face, Solid, Surface, Wire};
+        use truck_topology::shell::ShellCondition;
+        let circle = |radius: f64, phase: f64| -> Wire {
+            let vertex =
+                builder::vertex(Point3::new(radius * phase.cos(), radius * phase.sin(), 0.0));
+            builder::rsweep(
+                &vertex,
+                Point3::origin(),
+                Vector3::unit_z(),
+                Rad(2.0 * PI),
+                2,
+            )
+        };
+        let disk: Face =
+            builder::try_attach_plane(vec![circle(1.0, 0.0), circle(0.9995, PI / 8.0).inverse()])
+                .expect("the concentric annular wires are planar and disjoint"); // H-1: test fixture
+        let solid: Solid = builder::tsweep(&disk, Vector3::unit_z());
+        let shell = solid.boundaries()[0].compress();
+        let meshed = cshell_tessellation_with_outcomes(
+            &shell,
+            0.01,
+            by_search_nearest_parameter,
+            unevidenced_lattice,
+            |surface: &Surface| match surface {
+                Surface::Plane(plane) => formal::identify_plane(plane),
+                _ => formal::SupportSurfaceSchema::not_structurally_identified(
+                    formal::SchemaIdentificationFailure::NoStructuralReader {
+                        representation: "annulus fixture curved side",
+                    },
+                ),
+            },
+            |_| {
+                formal::CurveSchema::not_structurally_identified(
+                    formal::CurveSchemaFailure::NoStructuralReader {
+                        representation: "annulus fixture source curve",
+                    },
+                )
+            },
+        )
+        .shell;
+        assert!(
+            meshed.faces.iter().all(|face| face
+                .surface
+                .as_ref()
+                .is_some_and(|mesh| !mesh.faces().is_empty())),
+            "all annular solid faces survive"
+        );
+        let mut mesh = meshed.to_polygon();
+        mesh.put_together_same_attrs(TOLERANCE)
+            .remove_unused_attrs();
+        assert_eq!(
+            mesh.shell_condition(),
+            ShellCondition::Closed,
+            "crossing coarse trim chords must be refined at their shared BREP edges"
+        );
+    }
+
+    #[test]
+    fn sphere_pole_longitude_does_not_change_the_shared_arc_chart() {
+        assert_spherical_octant_preserves_shared_arcs(0, 0.0);
+    }
+
+    #[test]
+    fn sphere_wire_starting_at_pole_preserves_shared_arcs() {
+        assert_spherical_octant_preserves_shared_arcs(1, 0.0);
+    }
+
+    #[test]
+    fn a_regular_source_point_near_a_pole_is_not_collapsed() {
+        let sphere = truck_geometry::prelude::Sphere::new(Point3::origin(), 0.03016);
+        let uv = Point2::new(1.4901161193847656e-8, 1.47262155637022);
+        let point = sphere.subs(uv.x, uv.y);
+        let ctx = ToleranceCtx::new(0.03016, TOLERANCE, TOLERANCE, TOLERANCE)
+            .expect("the sphere fixture has a finite model scale")
+            .value; // H-1: test fixture
+        assert!(
+            source_sphere_pole_uv(
+                &sphere,
+                point,
+                uv,
+                &CertifiedLattice::sphere_azimuth(Axis::V),
+                &ctx
+            )
+            .is_none(),
+            "near-pole geometry must not be pinned using a meshing or angular tolerance"
+        );
+    }
+
+    #[test]
+    fn sphere_pole_projection_roundoff_preserves_shared_arcs() {
+        assert_spherical_octant_preserves_shared_arcs(0, 1.4901161193847656e-8);
+    }
+
+    fn assert_spherical_octant_preserves_shared_arcs(first_edge: usize, pole_colatitude: f64) {
+        let sphere = truck_geometry::prelude::Sphere::new(Point3::origin(), 0.03016);
+        let incoming = 1.5 * PI;
+        let outgoing = PI;
+        let mut arcs: Vec<Vec<Point3>> = vec![
+            (0..=16)
+                .map(|i| sphere.subs(0.5 * PI * (1.0 - i as f64 / 16.0), incoming))
+                .collect(),
+            (0..=16)
+                .map(|i| sphere.subs(0.5 * PI * i as f64 / 16.0, outgoing))
+                .collect(),
+            (0..=16)
+                .map(|i| sphere.subs(0.5 * PI, outgoing + 0.5 * PI * i as f64 / 16.0))
+                .collect(),
+        ];
+        arcs.rotate_left(first_edge);
+        let samples: Vec<Point3> = arcs
+            .iter()
+            .flat_map(|arc| arc.iter().take(16).copied())
+            .collect();
+        let wire = arcs
+            .into_iter()
+            .enumerate()
+            .map(|(index, points)| SourcePolyline {
+                curve: PolylineCurve::from(points),
+                source: SourceEdgeUse {
+                    bound: BoundId(0),
+                    index,
+                    orientation: true,
+                },
+            });
+        let project = |surface: &truck_geometry::prelude::Sphere, point: Point3, hint| {
+            if point.distance(Point3::new(0.0, 0.0, 0.03016)) < 1e-12 {
+                // A pole has no longitude. A legal arbitrary representative
+                // must not select a different deck for the departing meridian.
+                Some((pole_colatitude, 1.47262155637022))
+            } else {
+                by_search_nearest_parameter(surface, point, hint)
+            }
+        };
+        let piece = PolyBoundaryPiece::try_new(
+            &sphere,
+            wire,
+            project,
+            0.1,
+            &CertifiedLattice::sphere_azimuth(Axis::V),
+        )
+        .expect("a spherical octant lifts"); // H-1: test fixture
+        assert_eq!(
+            piece.0.len(),
+            samples.len() + 1,
+            "all shared arc samples survive"
+        );
+        let lo = piece.0.iter().map(|p| p.uv.y).fold(f64::INFINITY, f64::min);
+        let hi = piece
+            .0
+            .iter()
+            .map(|p| p.uv.y)
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            hi - lo <= 0.5 * PI + 1e-6,
+            "a pole representative must not open a 90-degree octant into a 270-degree chart: {}",
+            hi - lo
+        );
+        for (lifted, point) in piece.0.iter().zip(samples.iter().cycle()) {
+            assert_eq!(
+                lifted.point, *point,
+                "the pole fix preserves canonical source samples"
+            );
+        }
+        let lattice = CertifiedLattice::sphere_azimuth(Axis::V);
+        let boundary = PolyBoundary::new(vec![piece], &sphere, 0.1, &lattice);
+        let mesh = trimming_tessellation_result(&sphere, &boundary, 0.1, &lattice)
+            .expect("the corrected spherical octant meshes"); // H-1: test fixture
+        let mut edges = std::collections::HashMap::<(usize, usize), usize>::new();
+        for tri in mesh.tri_faces() {
+            for (a, b) in [
+                (tri[0].pos, tri[1].pos),
+                (tri[1].pos, tri[2].pos),
+                (tri[2].pos, tri[0].pos),
+            ] {
+                *edges.entry((a.min(b), a.max(b))).or_default() += 1;
+            }
+        }
+        let boundary_vertices: std::collections::HashSet<usize> = edges
+            .iter()
+            .filter(|(_, count)| **count == 1)
+            .flat_map(|(&(a, b), _)| [a, b])
+            .collect();
+        for point in samples {
+            assert!(
+                boundary_vertices
+                    .iter()
+                    .any(|&i| mesh.positions()[i].near(&point)),
+                "every shared arc sample must remain on the realized face boundary: {point:?}"
+            );
+        }
+        assert!(
+            edges.values().all(|&count| count <= 2),
+            "the octant has no overlapping triangles"
+        );
+    }
+
+    #[test]
+    fn curved_trim_does_not_become_periodic_strip_support_rows() {
+        let cylinder = Cylinder::new(Point3::origin(), 0.05)
+            .expect("valid cylinder radius")
+            .value; // H-1: test fixture
+        let mut points: Vec<SurfacePoint> = Vec::new();
+        for i in 0..16 {
+            let angle = 0.5 * PI * i as f64 / 16.0;
+            // An admitted projection has a slightly bowed cap latitude; its
+            // shared world samples remain on the planar source cap.
+            let latitude = 0.002 * (2.0 * angle).sin();
+            points.push((Point2::new(angle, latitude), cylinder.subs(angle, 0.0)).into());
+        }
+        for i in 0..16 {
+            let latitude = -i as f64 / 16.0;
+            points.push(
+                (
+                    Point2::new(0.5 * PI, latitude),
+                    cylinder.subs(0.5 * PI, latitude),
+                )
+                    .into(),
+            );
+        }
+        for i in 0..16 {
+            let angle = 0.5 * PI * (1.0 - i as f64 / 16.0);
+            points.push((Point2::new(angle, -1.0), cylinder.subs(angle, -1.0)).into());
+        }
+        for i in 0..16 {
+            let latitude = -1.0 + i as f64 / 16.0;
+            points.push((Point2::new(0.0, latitude), cylinder.subs(0.0, latitude)).into());
+        }
+        let n = points.len();
+        let source = SourceEdgeUse {
+            bound: BoundId(0),
+            index: 0,
+            orientation: true,
+        };
+        let boundary = PolyBoundary(vec![BoundaryLoop::new(
+            points,
+            vec![SegmentOrigin::Source; n],
+            vec![vec![source]; n],
+        )]);
+        let mesh = trimming_tessellation_result(
+            &cylinder,
+            &boundary,
+            0.1,
+            &unevidenced_lattice(&cylinder),
+        )
+        .expect("the curved trim meshes"); // H-1: test fixture
+        for tri in mesh.tri_faces() {
+            let p = tri.map(|vertex| mesh.positions()[vertex.pos]);
+            assert!(
+                !p.iter().all(|point| point.z.abs() < 1e-12),
+                "surface sampling must not turn a curved trim's latitudes into cap material"
+            );
+        }
+    }
+
+    #[test]
+    fn adjoining_cylinder_charts_have_no_overlapping_material() {
+        let cylinder = Cylinder::new(Point3::origin(), 1.5)
+            .expect("valid cylinder radius")
+            .value; // H-1: test fixture
+        let mut unique: Vec<Point3> = Vec::new();
+        let mut edges = std::collections::HashMap::<(usize, usize), usize>::new();
+        for half in 0..2 {
+            let phase = half as f64 * PI;
+            let mut points: Vec<SurfacePoint> = Vec::new();
+            for i in 0..12 {
+                let v = phase + PI * i as f64 / 12.0;
+                points.push((Point2::new(v, -35.8), cylinder.subs(v, -35.8)).into());
+            }
+            for i in 0..16 {
+                let u = -35.8 + 7.9 * i as f64 / 16.0;
+                points.push((Point2::new(phase + PI, u), cylinder.subs(phase + PI, u)).into());
+            }
+            for i in 0..2 {
+                let v = phase + PI * (1.0 - i as f64 / 2.0);
+                points.push((Point2::new(v, -27.9), cylinder.subs(v, -27.9)).into());
+            }
+            for i in 0..16 {
+                let u = -27.9 - 7.9 * i as f64 / 16.0;
+                points.push((Point2::new(phase, u), cylinder.subs(phase, u)).into());
+            }
+            let n = points.len();
+            let source = SourceEdgeUse {
+                bound: BoundId(0),
+                index: 0,
+                orientation: true,
+            };
+            let boundary = PolyBoundary(vec![BoundaryLoop::new(
+                points,
+                vec![SegmentOrigin::Source; n],
+                vec![vec![source]; n],
+            )]);
+            let mesh = trimming_tessellation_result(
+                &cylinder,
+                &boundary,
+                0.1,
+                &unevidenced_lattice(&cylinder),
+            )
+            .expect("regular half cylinder meshes"); // H-1: test fixture
+            let ids: Vec<usize> = mesh
+                .positions()
+                .iter()
+                .map(|&p| {
+                    if let Some(i) = unique.iter().position(|q| p.near(q)) {
+                        i
+                    } else {
+                        unique.push(p);
+                        unique.len() - 1
+                    }
+                })
+                .collect();
+            for tri in mesh.tri_faces() {
+                let [a, b, c] = tri.map(|vertex| mesh.positions()[vertex.pos]);
+                let centre = (a.to_vec() + b.to_vec() + c.to_vec()) / 3.0;
+                let radial = Vector3::new(centre.x, centre.y, 0.0);
+                assert!(
+                    (b - a).cross(c - a).dot(radial) > 1e-12,
+                    "a cylinder triangle must have positive radial coverage, not span its diameter"
+                );
+                let mut key = [ids[tri[0].pos], ids[tri[1].pos], ids[tri[2].pos]];
+                key.sort();
+                for (a, b) in [(key[0], key[1]), (key[1], key[2]), (key[0], key[2])] {
+                    *edges.entry((a, b)).or_default() += 1;
+                }
+            }
+        }
+        assert!(
+            edges.values().all(|&count| count <= 2),
+            "adjoining cylinder charts must not overlap along their shared seams"
+        );
+    }
+
+    #[test]
+    fn stretched_cylinder_chart_has_no_overlapping_triangles() {
+        let cylinder = RevolutedCurve::by_revolution(
+            Line(Point3::new(1.45, 0.0, 0.0), Point3::new(1.45, 0.0, 1000.0)),
+            Point3::origin(),
+            Vector3::unit_z(),
+        );
+        let height = 6.2 / 1000.0;
+        let phase = 0.17;
+        let mut points: Vec<SurfacePoint> = Vec::new();
+        for i in 0..24 {
+            let v = phase - 2.0 * PI * i as f64 / 24.0;
+            points.push((Point2::new(height, v), cylinder.subs(height, v)).into());
+        }
+        for i in 0..16 {
+            let u = height * (1.0 - i as f64 / 16.0);
+            let v = phase - 2.0 * PI;
+            points.push((Point2::new(u, v), cylinder.subs(u, v)).into());
+        }
+        for i in 0..24 {
+            let v = phase - 2.0 * PI + 2.0 * PI * i as f64 / 24.0;
+            points.push((Point2::new(0.0, v), cylinder.subs(0.0, v)).into());
+        }
+        for i in 0..16 {
+            let u = height * i as f64 / 16.0;
+            points.push((Point2::new(u, phase), cylinder.subs(u, phase)).into());
+        }
+        let n = points.len();
+        let source = SourceEdgeUse {
+            bound: BoundId(0),
+            index: 0,
+            orientation: true,
+        };
+        let boundary = PolyBoundary(vec![BoundaryLoop::new(
+            points,
+            vec![SegmentOrigin::Source; n],
+            vec![vec![source]; n],
+        )]);
+        let mesh = trimming_tessellation_result(
+            &cylinder,
+            &boundary,
+            0.1,
+            &unevidenced_lattice(&cylinder),
+        )
+        .expect("a regular cylinder chart must mesh"); // H-1: test fixture
+        let mut unique: Vec<Point3> = Vec::new();
+        let ids: Vec<usize> = mesh
+            .positions()
+            .iter()
+            .map(|&p| {
+                if let Some(i) = unique.iter().position(|q| p.near(q)) {
+                    i
+                } else {
+                    unique.push(p);
+                    unique.len() - 1
+                }
+            })
+            .collect();
+        let mut triangles = std::collections::HashSet::new();
+        let mut edges = std::collections::HashMap::<(usize, usize), usize>::new();
+        for tri in mesh.tri_faces() {
+            let mut key = [ids[tri[0].pos], ids[tri[1].pos], ids[tri[2].pos]];
+            key.sort();
+            assert!(
+                triangles.insert(key),
+                "the periodic chart must not cover a world triangle twice"
+            );
+            for (a, b) in [(key[0], key[1]), (key[1], key[2]), (key[0], key[2])] {
+                *edges.entry((a, b)).or_default() += 1;
+            }
+        }
+        assert!(
+            edges.values().all(|&count| count <= 2),
+            "a cylinder's seam must not acquire overlapping material"
+        );
+    }
+
+    #[test]
+    fn seam_bounded_cone_band_does_not_invent_an_apex() {
+        let cone = RevolutedCurve::by_revolution(
+            Line(Point3::new(1.0, 0.0, 0.0), Point3::new(2.0, 0.0, 1.0)),
+            Point3::origin(),
+            Vector3::unit_z(),
+        );
+        let points: Vec<SurfacePoint> = [
+            (0.0, 0.0),
+            (1.0, 0.0),
+            (1.0, PI),
+            (1.0, 2.0 * PI),
+            (0.0, 2.0 * PI),
+            (0.0, PI),
+        ]
+        .into_iter()
+        .map(|(u, v)| (Point2::new(u, v), cone.subs(u, v)).into())
+        .collect();
+        assert!(
+            CollapsedPeriodicBoundaryPair::try_classify(
+                &cone,
+                &[points],
+                &[],
+                cone.try_range_tuple(),
+                &unevidenced_lattice(&cone),
+            )
+            .is_none(),
+            "a seam-bounded annulus has no collapsed apex boundary"
+        );
+    }
+
+    #[test]
+    fn short_straight_edges_preserve_shared_source_samples() {
+        let plane = Plane::new(
+            Point3::origin(),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+        );
+        let samples = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.00005, 0.0, 0.0),
+            Point3::new(0.0, 0.00005, 0.0),
+        ];
+        let wire = (0..3).map(|i| SourcePolyline {
+            curve: PolylineCurve::from(vec![samples[i], samples[(i + 1) % 3]]),
+            source: SourceEdgeUse {
+                bound: BoundId(0),
+                index: i,
+                orientation: true,
+            },
+        });
+        let piece = PolyBoundaryPiece::try_new(
+            &plane,
+            wire,
+            by_search_nearest_parameter,
+            0.1,
+            &unevidenced_lattice(&plane),
+        )
+        .expect("a short planar wire lifts"); // H-1: test fixture
+        assert_eq!(
+            piece.0.len(),
+            4,
+            "lifting must preserve the shared source sample count"
+        );
+        for (lifted, sample) in piece.0.iter().zip(samples.iter().cycle()) {
+            assert_eq!(
+                lifted.point, *sample,
+                "no face-local straight-edge subdivisions"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_curved_edge_preserves_source_samples() {
+        let cylinder = RevolutedCurve::by_revolution(
+            Line(Point3::new(1.0, 0.0, 0.0), Point3::new(1.0, 0.0, 1.0)),
+            Point3::origin(),
+            Vector3::unit_z(),
+        );
+        let plane = Plane::new(
+            Point3::origin(),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+        );
+        let mut samples: Vec<Point3> = [0.0, 0.92 * PI, 1.84 * PI, 2.0 * PI]
+            .into_iter()
+            .map(|v| cylinder.subs(0.0, v))
+            .collect();
+        samples[3] = samples[0];
+        let source = SourceEdgeUse {
+            bound: BoundId(0),
+            index: 0,
+            orientation: true,
+        };
+        let wire = || {
+            std::iter::once(SourcePolyline {
+                curve: PolylineCurve::from(samples.clone()),
+                source,
+            })
+        };
+        let cyl_piece = PolyBoundaryPiece::try_new(
+            &cylinder,
+            wire(),
+            by_search_nearest_parameter,
+            0.5,
+            &unevidenced_lattice(&cylinder),
+        )
+        .expect("the curved edge lifts on its cylinder"); // H-1: test fixture
+        let plane_piece = PolyBoundaryPiece::try_new(
+            &plane,
+            wire(),
+            by_search_nearest_parameter,
+            0.5,
+            &unevidenced_lattice(&plane),
+        )
+        .expect("the same curved edge lifts on its cap"); // H-1: test fixture
+        for piece in [&cyl_piece, &plane_piece] {
+            assert_eq!(
+                piece.0.len(),
+                samples.len(),
+                "lifting must not add a face-local boundary sample"
+            );
+            for (lifted, sample) in piece.0.iter().zip(&samples) {
+                assert_eq!(
+                    lifted.point, *sample,
+                    "source samples survive lifting verbatim"
+                );
+            }
+        }
     }
 }

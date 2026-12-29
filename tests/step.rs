@@ -322,3 +322,97 @@ fn step_colours_do_not_change_the_geometry() {
         "triangle count must not change with appearance"
     );
 }
+
+#[test]
+fn compiled_scene_preserves_declared_and_lost_step_faces() {
+    let bytes = std::fs::read(fixture("bracket.step")).unwrap();
+    let source = String::from_utf8(bytes).unwrap();
+    let declared = source.matches("ADVANCED_FACE(").count();
+    // A bad extra source shell cannot silently disappear from the census.
+    let extra = "#900001=PLANE('',#900002);\n#900003=ADVANCED_FACE('',(),#900001,.T.);\n#900004=OPEN_SHELL('',(#900003));\n";
+    let modified = source.replacen(
+        "ENDSEC;\nEND-ISO-10303-21;",
+        &format!("{extra}ENDSEC;\nEND-ISO-10303-21;"),
+        1,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("incomplete.step");
+    std::fs::write(&path, modified).unwrap();
+    let scene = compile_scene(&path, UpAxis::Z, &mut Timings::default()).unwrap();
+    let stats = scene.statistics.step_import.expect("STEP census");
+    assert_eq!(stats.declared_faces, declared + 1);
+    assert_eq!(stats.lost_faces, 1);
+}
+
+#[test]
+fn helically_trimmed_cylinder_tracks_the_surface_between_trims() {
+    // A radius-3 cylinder trimmed by two winding curves separated by 8
+    // along the axis. Each covers two revolutions. The open face has no
+    // caps or neighboring faces that could hide a chord through the core.
+    let path = fixture("ribbon.step");
+    let scene = compile_scene(&path, UpAxis::Z, &mut Timings::default()).unwrap();
+    assert_eq!(scene.statistics.step_import.unwrap().lost_faces, 0);
+    assert_ribbon(&scene.geometries[0], 1.0);
+
+    // Reversing the surface sense swaps the processor's two parameter axes.
+    let dir = tempfile::tempdir().unwrap();
+    let reversed = dir.path().join("reversed.step");
+    let text = read_step(&path).replace(
+        "ADVANCED_FACE('',(#3),#5,.T.)",
+        "ADVANCED_FACE('',(#3),#5,.F.)",
+    );
+    std::fs::write(&reversed, text).unwrap();
+    let scene = compile_scene(&reversed, UpAxis::Z, &mut Timings::default()).unwrap();
+    assert_ribbon(&scene.geometries[0], -1.0);
+}
+
+fn assert_ribbon(mesh: &look::scene::Geometry, sense: f32) {
+    let mut area = 0.0;
+    let mut worst = 0.0_f32;
+    for tri in mesh.indices.chunks_exact(3) {
+        let [a, b, c] =
+            [tri[0], tri[1], tri[2]].map(|i| glam::Vec3::from(mesh.vertices[i as usize].position));
+        let cross = (b - a).cross(c - a);
+        assert!(
+            sense * cross.truncate().dot((a + b + c).truncate()) > 0.0,
+            "inconsistent winding"
+        );
+        area += cross.length() * 0.5;
+        for midpoint in [(a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5] {
+            worst = worst.max((midpoint.truncate().length() - 3.0).abs());
+        }
+    }
+    let tolerance = glam::vec3(6.0, 6.0, 32.0).length()
+        * look::step::meshing_policy::MeshingPolicy::DEFAULT.relative_linear_deflection as f32;
+    assert!(
+        worst <= tolerance,
+        "radial error {worst} exceeds {tolerance}"
+    );
+    let expected_area = 2.0 * std::f32::consts::TAU * 3.0 * 8.0;
+    assert!((area / expected_area - 1.0).abs() < 0.01, "area {area}");
+}
+
+#[test]
+fn ruled_strip_with_a_split_rail_is_consistently_oriented() {
+    // Two copies of y = x(10-x)/5, separated by 0.01. Splitting one
+    // rail at x=3.1 makes the boundary samples fall out of phase.
+    let scene = compile_scene(&fixture("strip.step"), UpAxis::Z, &mut Timings::default()).unwrap();
+    let mesh = &scene.geometries[0];
+    let mut directed = std::collections::HashSet::new();
+    let mut area = 0.0;
+    for tri in mesh.indices.chunks_exact(3) {
+        let [a, b, c] = [tri[0], tri[1], tri[2]]
+            .map(|i| glam::Vec3::from(mesh.vertices[i as usize].position).as_dvec3());
+        let twice = (b - a).cross(c - a).z;
+        assert!(twice > 0.0, "folded or collapsed triangle at {a}");
+        area += twice * 0.5;
+        let key = |v: glam::DVec3| v.to_array().map(f64::to_bits);
+        for (p, q) in [(a, b), (b, c), (c, a)] {
+            assert!(
+                directed.insert((key(p), key(q))),
+                "repeated directed edge at {p}"
+            );
+        }
+    }
+    assert!((area - 0.1).abs() < 0.002, "area {area}");
+}

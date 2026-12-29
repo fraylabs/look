@@ -1,6 +1,16 @@
 use super::*;
 use crate::common::PartAttrs;
 
+// Constructors elsewhere in the kernel can still assert on unusual geometry.
+// Conversion is transactional: a panic refuses this entity, before its arena
+// position is claimed, so neighboring source faces remain loadable.
+fn geometry_conversion<T>(convert: impl FnOnce() -> Option<T>) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(convert)).unwrap_or_else(|_| {
+        eprintln!("STEP geometry conversion panicked; refusing the source entity");
+        None
+    })
+}
+
 impl Table {
     fn place_holder_edge_any_to_index_and_edge_curve(
         &self,
@@ -130,32 +140,34 @@ impl Table {
             .filter_map(move |edge| self.place_holder_edge_any_to_index_and_edge_curve(&edge));
         for (idx, edge) in edge_curves {
             arena.get_or_try_insert(EdgeCurveId::new(idx), move || {
-                let edge_curve = edge
-                    .clone()
-                    .into_owned(self)
-                    .map_err(|e| eprintln!("{e}"))
-                    .ok()?;
-                let curve = edge_curve
-                    .parse_curve3d()
-                    .map_err(|e| eprintln!("{e}"))
-                    .ok()?;
-                let Ref(Name::Entity(front_idx)) = edge.edge_start else {
-                    return None;
-                };
-                let Ref(Name::Entity(back_idx)) = edge.edge_end else {
-                    return None;
-                };
-                // An edge whose endpoints did not convert is not an edge. The
-                // bare `usize` pair is what `CompressedEdge` demands, so this is
-                // one of the few places a `VertexIndex` has to be unwrapped, and
-                // it happens only after the lookup proved the vertex exists.
-                let endpoints = (
-                    vertices.index_of(VertexPointId::new(front_idx))?.position(),
-                    vertices.index_of(VertexPointId::new(back_idx))?.position(),
-                );
-                Some(CompressedEdge {
-                    vertices: endpoints,
-                    curve,
+                geometry_conversion(|| {
+                    let edge_curve = edge
+                        .clone()
+                        .into_owned(self)
+                        .map_err(|e| eprintln!("{e}"))
+                        .ok()?;
+                    let curve = edge_curve
+                        .parse_curve3d_for_tessellation()
+                        .map_err(|e| eprintln!("{e}"))
+                        .ok()?;
+                    let Ref(Name::Entity(front_idx)) = edge.edge_start else {
+                        return None;
+                    };
+                    let Ref(Name::Entity(back_idx)) = edge.edge_end else {
+                        return None;
+                    };
+                    // An edge whose endpoints did not convert is not an edge. The
+                    // bare `usize` pair is what `CompressedEdge` demands, so this is
+                    // one of the few places a `VertexIndex` has to be unwrapped, and
+                    // it happens only after the lookup proved the vertex exists.
+                    let endpoints = (
+                        vertices.index_of(VertexPointId::new(front_idx))?.position(),
+                        vertices.index_of(VertexPointId::new(back_idx))?.position(),
+                    );
+                    Some(CompressedEdge {
+                        vertices: endpoints,
+                        curve,
+                    })
                 })
             });
         }
@@ -270,6 +282,23 @@ impl Table {
         .ok_or(FaceLossReason::WireNotClosed)
     }
 
+    /// OCCT's SolidWorks/ProE convention reverses bound wires for a negative
+    /// major radius, while the face retains its declared SameSense. Keep this
+    /// separate from carrier conversion so pcurves retain the native UV chart.
+    fn source_reverses_torus_bounds(&self, face: &FaceSurfaceHolder) -> bool {
+        if let PlaceHolder::Ref(Name::Entity(id)) = &face.face_geometry {
+            return self
+                .toroidal_surface
+                .get(id)
+                .is_some_and(|torus| torus.major_radius < 0.0);
+        }
+        let Ok(SurfaceAny::ElementarySurface(source)) = face.face_geometry.clone().into_owned(self)
+        else {
+            return false;
+        };
+        matches!(source.as_ref(), ElementarySurfaceAny::ToroidalSurface(torus) if torus.major_radius < 0.0)
+    }
+
     /// The supporting surface of a face, converted once per source entity.
     ///
     /// Surfaces are the third entity kind to resolve through the one generic
@@ -299,15 +328,17 @@ impl Table {
         surfaces: &mut Arena<SurfaceKind, Surface>,
     ) -> Option<(Surface, Option<u64>)> {
         let convert = || {
-            let step_surface: SurfaceAny = face
-                .face_geometry
-                .clone()
-                .into_owned(self)
-                .map_err(|e| eprintln!("{e}"))
-                .ok()?;
-            Surface::try_from(&step_surface)
-                .map_err(|e| eprintln!("{e}"))
-                .ok()
+            geometry_conversion(|| {
+                let step_surface: SurfaceAny = face
+                    .face_geometry
+                    .clone()
+                    .into_owned(self)
+                    .map_err(|e| eprintln!("{e}"))
+                    .ok()?;
+                Surface::try_from(&step_surface)
+                    .map_err(|e| eprintln!("{e}"))
+                    .ok()
+            })
         };
         // An inline owned surface has no entity id, so there is no identity to
         // be canonical about: it belongs to this face alone, and it has no
@@ -481,6 +512,7 @@ impl Table {
                 surface_id: surface_id.map(SourceEntityId::new),
                 ..partial
             };
+            let reverse_bounds = self.source_reverses_torus_bounds(&face);
             if !face.same_sense && std::env::var_os("TRUCK_NO_INVERT").is_none() {
                 surface.invert()
             }
@@ -566,7 +598,16 @@ impl Table {
                 // (§31a) now permits.
                 boundaries: wires
                     .into_iter()
-                    .map(TopologicallyClosedWire::into_edges)
+                    .map(|wire| {
+                        let mut edges = wire.into_edges();
+                        if reverse_bounds {
+                            edges.reverse();
+                            for edge in &mut edges {
+                                edge.orientation = !edge.orientation;
+                            }
+                        }
+                        edges
+                    })
                     .collect(),
                 orientation,
                 // The whole reference chain, not one collapsed id. Every later
@@ -794,7 +835,7 @@ impl Table {
         let attrs = PartAttrs {
             id: product.id.clone(),
             name: product.name.clone(),
-            description: product.description.clone(),
+            description: product.description.clone().unwrap_or_default(),
         };
 
         let Some(sdr) = self.shape_definition_representation.values().find(|sdr| {
@@ -898,7 +939,7 @@ impl Table {
         let attrs = PartAttrs {
             id: next_assy.id.clone(),
             name: next_assy.name.clone(),
-            description: next_assy.description.clone(),
+            description: next_assy.description.clone().unwrap_or_default(),
         };
 
         let Some(cdsr) = self
@@ -912,7 +953,9 @@ impl Table {
                 pds_idx == idx
             })
         else {
-            return Err("".into());
+            return Err(
+                "missing CONTEXT_DEPENDENT_SHAPE_REPRESENTATION for assembly occurrence".into(),
+            );
         };
 
         let PlaceHolder::Ref(Name::Entity(srrwt_idx)) = &cdsr.representation_relation else {
@@ -925,7 +968,35 @@ impl Table {
         else {
             return Err("failed to reference `shape_representation_relationship`".into());
         };
-        let idtf = srrwt.transformation_operator.clone().into_owned(self)?;
+        let mut idtf = srrwt.transformation_operator.clone().into_owned(self)?;
+        // The relationship maps rep_1 to rep_2. Assembly edges always map
+        // child coordinates to parent coordinates; exporters may name either
+        // representation first (SolidWorks names the parent first).
+        let parent_rep = self
+            .shape_definition_representation
+            .values()
+            .find_map(|sdr| {
+                let PlaceHolder::Ref(Name::Entity(pds_id)) = &sdr.definition else {
+                    return None;
+                };
+                let pds = self.product_definition_shape.get(pds_id)?;
+                if pds.definition != PlaceHolder::Ref(Name::Entity(parent_idx)) {
+                    return None;
+                }
+                Some(&sdr.used_representation)
+            });
+        match parent_rep {
+            Some(rep) if rep == &srrwt.rep_1 => {
+                std::mem::swap(&mut idtf.transform_item_1, &mut idtf.transform_item_2);
+            }
+            Some(rep) if rep == &srrwt.rep_2 => {}
+            _ => {
+                return Err(
+                    "assembly placement relationship does not identify the parent representation"
+                        .into(),
+                )
+            }
+        }
 
         let entity = AssembleEntity {
             matrix: NodeMatrix::Transform(idtf.into()),
@@ -956,6 +1027,10 @@ impl Table {
             } else if let Some(next_assy) = self.next_assembly_usage_occurrence.get(&idx) {
                 assy_nodes.push(self.assy_node_entity(pds_idx, next_assy)?);
             }
+        }
+
+        if assy_nodes.len() != self.next_assembly_usage_occurrence.len() {
+            return Err("not every NEXT_ASSEMBLY_USAGE_OCCURRENCE has a resolved product shape relationship".into());
         }
 
         let adjacency = assy_nodes
@@ -1637,6 +1712,26 @@ DATA;
 ENDSEC;
 END-ISO-10303-21;
 "#;
+
+    #[test]
+    fn reversed_representation_relationship_keeps_child_world_placement() {
+        let forward = Table::from_step(FIXTURE).unwrap();
+        let reversed_text = FIXTURE.replace("#160,#163)", "#163,#160)").replace(
+            "#630 = ITEM_DEFINED_TRANSFORMATION('','',#141,#144);",
+            "#630 = ITEM_DEFINED_TRANSFORMATION('','',#144,#141);",
+        );
+        let reversed = Table::from_step(&reversed_text).unwrap();
+        let forward_assy = forward.step_assy().unwrap();
+        let reversed_assy = reversed.step_assy().unwrap();
+        let matrix_for = |assy: &StepAssembly| {
+            let edge = assy
+                .all_edges()
+                .find(|edge| edge.attrs().id == "occA")
+                .unwrap();
+            Matrix4::try_from(edge.matrix()).unwrap()
+        };
+        assert_eq!(matrix_for(&forward_assy), matrix_for(&reversed_assy));
+    }
 
     fn mapped_assembly() -> (
         StepAssembly,

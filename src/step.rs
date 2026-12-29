@@ -11,15 +11,19 @@ pub mod appearance;
 pub mod circular_arc;
 pub mod cone;
 pub mod cylinder;
+mod cylinder_refinement;
 pub mod lattice;
 pub mod meshing_policy;
 pub mod part21;
 pub mod policy_geometry;
+mod ruled_refinement;
+mod shared_vertex;
 pub mod spline_carrier;
 mod tessellated;
 pub mod torus_deck;
+mod traversal_grid;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -30,7 +34,10 @@ use truck_meshalgo::tessellation::{TessellationFailureReason, TorusAnnulusAttemp
 use truck_stepio::common::PartAttrs;
 use truck_stepio::r#in::Table;
 use truck_stepio::r#in::convert::{FaceLossReason, NodeMatrix, ProductShape};
-use truck_stepio::r#in::ruststep::{ast::Name, tables::PlaceHolder};
+use truck_stepio::r#in::ruststep::{
+    ast::{EntityInstance, Name},
+    tables::PlaceHolder,
+};
 use truck_stepio::r#in::step_geometry::{Curve3D, Surface};
 use truck_topology::compress::{CompressedShell, FaceProvenance, SourceEntityId};
 
@@ -176,7 +183,11 @@ pub type StepTriangleSoup = (Vec<[f32; 3]>, Vec<u32>, Vec<[f32; 4]>);
 pub struct AssemblyDefinition {
     /// The source product name this definition belongs to.
     pub node_name: String,
+    /// Empty when the source leaf has no surviving geometry; the scene carries
+    /// a structure error while retaining its occurrences and placements.
     pub soup: StepTriangleSoup,
+    /// Evaluator normals aligned with the unwelded soup vertices.
+    pub surface_normals: Vec<[f32; 3]>,
 }
 
 /// One source occurrence: which definition to render and where in world space.
@@ -199,39 +210,84 @@ pub struct StepAssemblyScene {
     pub occurrences: Vec<AssemblyOccurrence>,
     /// Product definitions in the assembly graph (geometry-bearing or not).
     pub nodes: usize,
+    /// Source components that could not be represented.
+    pub structure_errors: Vec<String>,
+}
+
+/// Source definition faces declared and lost during STEP import.
+#[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct StepImportStats {
+    pub declared_faces: usize,
+    pub lost_faces: usize,
 }
 
 /// Which scene shape a STEP document has.
 pub enum StepScene {
     /// No meaningful assembly occurrence graph: today's flat single-part path.
     Flat(StepTriangleSoup),
+    /// Renderable fallback with an unresolved source assembly graph.
+    IncompleteFlat(StepTriangleSoup, String),
     /// A source assembly graph, resolved into definitions and occurrences.
     Assembly(StepAssemblyScene),
 }
 
 /// Parse a STEP document into the scene shape its source actually declares.
 ///
-/// A file with no `NEXT_ASSEMBLY_USAGE_OCCURRENCE`, or whose assembly graph
-/// cannot be built, keeps the ordinary single-part path untouched.
+/// Genuine assembly leaves stay grouped; flat multipart exports split by solid.
+/// A failed occurrence graph retains a renderable fallback with a loss reason.
 pub fn parse_step_scene(bytes: &[u8], timings: &mut Timings) -> anyhow::Result<StepScene> {
-    let (table, text) = parse_step_table_input(bytes, timings)?;
+    parse_step_scene_with_stats(bytes, timings).map(|(scene, _)| scene)
+}
 
-    // Only attempt the assembly path on a file that declares occurrences; a
-    // plain part file has no graph and must stay exactly where it was.
-    if table.next_assembly_usage_occurrence.is_empty() {
-        return parse_step_table(table, &text, timings).map(StepScene::Flat);
+/// Parse the geometry and retain the source-face census for downstream checks.
+pub fn parse_step_scene_with_stats(
+    bytes: &[u8],
+    timings: &mut Timings,
+) -> anyhow::Result<(StepScene, StepImportStats)> {
+    let (table, text, declared_occurrences) = parse_step_table_input(bytes, timings)?;
+    let mut stats = StepImportStats::default();
+
+    if declared_occurrences != table.next_assembly_usage_occurrence.len() {
+        let reason = format!(
+            "STEP declares {declared_occurrences} assembly relationships, but only {} were read",
+            table.next_assembly_usage_occurrence.len()
+        );
+        return parse_step_table(table, &text, timings, &mut stats)
+            .map(|soup| (StepScene::IncompleteFlat(soup, reason), stats));
+    }
+    if declared_occurrences == 0 {
+        if table.manifold_solid_brep.len() > 1 {
+            return parse_flat_solids(table, timings, &mut stats)
+                .map(|scene| (StepScene::Assembly(scene), stats));
+        }
+        return parse_step_table(table, &text, timings, &mut stats)
+            .map(|soup| (StepScene::Flat(soup), stats));
     }
 
-    match parse_step_table_assembly(table, timings) {
-        Ok(scene) if !scene.occurrences.is_empty() => Ok(StepScene::Assembly(scene)),
-        // A file that names occurrences but whose graph does not resolve, or
-        // resolves to nothing renderable, degrades to the flat single-part
-        // path — today's behavior — rather than failing the render.
-        Ok(_) | Err(_) => {
-            let (table, text) = parse_step_table_input(bytes, timings)?;
-            parse_step_table(table, &text, timings).map(StepScene::Flat)
+    match parse_step_table_assembly(table, timings, &mut stats) {
+        Ok(scene) => Ok((StepScene::Assembly(scene), stats)),
+        Err(error) => {
+            let reason = format!("STEP assembly structure could not be resolved: {error:#}");
+            let (table, text, _) = parse_step_table_input(bytes, timings)?;
+            parse_step_table(table, &text, timings, &mut stats)
+                .map(|soup| (StepScene::IncompleteFlat(soup, reason), stats))
         }
     }
+}
+
+// Preserve source sign before carrier conversion takes the absolute radius.
+fn signed_torus_surface_ids(table: &Table) -> HashSet<u64> {
+    table
+        .toroidal_surface
+        .iter()
+        .filter_map(|(&id, torus)| {
+            (torus.major_radius.is_finite()
+                && torus.major_radius < 0.0
+                && torus.minor_radius.is_finite()
+                && torus.minor_radius > 0.0)
+                .then_some(id)
+        })
+        .collect()
 }
 
 /// Tessellate every shell in a STEP file into one indexed triangle mesh.
@@ -239,8 +295,8 @@ pub fn parse_step_scene(bytes: &[u8], timings: &mut Timings) -> anyhow::Result<S
 /// Positions carry no shared topology between faces, so each triangle brings
 /// its own vertices and normals are generated by the caller.
 pub fn parse_step(bytes: &[u8], timings: &mut Timings) -> anyhow::Result<StepTriangleSoup> {
-    let (table, text) = parse_step_table_input(bytes, timings)?;
-    parse_step_table(table, &text, timings)
+    let (table, text, _) = parse_step_table_input(bytes, timings)?;
+    parse_step_table(table, &text, timings, &mut StepImportStats::default())
 }
 
 /// The STEP table for a document, parsed once and handed to whichever scene
@@ -248,7 +304,10 @@ pub fn parse_step(bytes: &[u8], timings: &mut Timings) -> anyhow::Result<StepTri
 /// decoded text is returned too: an AP242 file that ships a pre-triangulated
 /// mesh has no shells, and reading the tree again is how its triangles are
 /// reached.
-fn parse_step_table_input(bytes: &[u8], timings: &mut Timings) -> anyhow::Result<(Table, String)> {
+fn parse_step_table_input(
+    bytes: &[u8],
+    timings: &mut Timings,
+) -> anyhow::Result<(Table, String, usize)> {
     let text = std::str::from_utf8(bytes)
         .map(std::borrow::Cow::Borrowed)
         // STEP is nominally ASCII, but exporters emit Latin-1 in comments and
@@ -263,6 +322,19 @@ fn parse_step_table_input(bytes: &[u8], timings: &mut Timings) -> anyhow::Result
         anyhow::bail!("STEP file contains no data section");
     }
     let section = exchange.data.swap_remove(0);
+    let declared_occurrences = section
+        .entities
+        .iter()
+        .filter(|entity| match entity {
+            EntityInstance::Simple { record, .. } => {
+                record.name == "NEXT_ASSEMBLY_USAGE_OCCURRENCE"
+            }
+            EntityInstance::Complex { subsuper, .. } => subsuper
+                .0
+                .iter()
+                .any(|record| record.name == "NEXT_ASSEMBLY_USAGE_OCCURRENCE"),
+        })
+        .count();
 
     // Hand the syntax tree over rather than lending it. The tree is roughly
     // eight times the size of the file and the table another three, so
@@ -271,7 +343,7 @@ fn parse_step_table_input(bytes: &[u8], timings: &mut Timings) -> anyhow::Result
     let table_started = Instant::now();
     let table = Table::from_owned_data_section(section);
     timings.record("step_table", table_started.elapsed());
-    Ok((table, text.into_owned()))
+    Ok((table, text.into_owned(), declared_occurrences))
 }
 
 /// Tessellate every shell in a STEP file into one indexed triangle mesh.
@@ -282,12 +354,14 @@ fn parse_step_table(
     table: Table,
     text: &str,
     timings: &mut Timings,
+    stats: &mut StepImportStats,
 ) -> anyhow::Result<StepTriangleSoup> {
     // The source-declared spline-axis closure of every spline surface entity,
     // read from the STEP table before conversion erases it. Keyed by surface
     // entity id, the same id `FaceProvenance.surface_id` carries per face, so
     // `wrap_shell_with_closure` can attach it to each face's `PolicySurface`.
     let closure_map = lattice::spline_closure_map(&table);
+    let signed_torus_surfaces = signed_torus_surface_ids(&table);
 
     // Effective face appearance, keyed by the source face entity id —
     // `FaceProvenance.definition_id`. Resolved before any shell is converted so
@@ -382,7 +456,14 @@ fn parse_step_table(
         .into_par_iter()
         .map(|shell| {
             let (declared, shell) = shell?;
-            mesh_shell(declared, shell, tolerance, &closure_map, policy)
+            mesh_shell(
+                declared,
+                shell,
+                tolerance,
+                &closure_map,
+                &signed_torus_surfaces,
+                policy,
+            )
         })
         .collect::<Vec<_>>();
     timings.record("step_tessellate", mesh_started.elapsed());
@@ -391,7 +472,14 @@ fn parse_step_table(
     let mut indices = Vec::new();
     let mut colors = Vec::new();
     let mut failures = Vec::new();
-    let mut faces = FaceTally::default();
+    let mut faces = FaceTally {
+        declared: table
+            .shell
+            .values()
+            .map(|shell| shell.cfs_faces.len())
+            .sum(),
+        ..FaceTally::default()
+    };
     let mut lost_faces: Vec<FaceProvenance> = Vec::new();
     let mut reason_counts: BTreeMap<TessellationFailureReason, usize> = BTreeMap::new();
     let mut torus_census_total: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -409,9 +497,15 @@ fn parse_step_table(
                         .and_then(|id| face_appearances.get(&id))
                         .map(|appearance| appearance.color)
                         .unwrap_or([1.0; 4]);
-                    append_polygon(&polygon, color, &mut positions, &mut indices, &mut colors);
+                    append_polygon(
+                        &polygon,
+                        color,
+                        &mut positions,
+                        &mut indices,
+                        &mut colors,
+                        None,
+                    );
                 }
-                faces.declared += mesh.tally.declared;
                 faces.total += mesh.tally.total;
                 faces.unsurfaced += mesh.tally.unsurfaced;
                 faces.empty += mesh.tally.empty;
@@ -429,9 +523,15 @@ fn parse_step_table(
         }
     }
 
+    *stats = StepImportStats {
+        declared_faces: faces.declared,
+        lost_faces: faces.lost(),
+    };
     if positions.is_empty() {
         anyhow::bail!(
-            "STEP tessellation produced no triangles{}",
+            "STEP tessellation produced no triangles: {} of {} STEP faces were lost{}",
+            stats.lost_faces,
+            stats.declared_faces,
             describe(&failures)
         );
     }
@@ -598,6 +698,7 @@ fn mesh_shell(
     shell: CompressedShell<Point3, Curve3D, Surface>,
     tolerance: f64,
     closure_map: &std::collections::HashMap<u64, lattice::SplineAxisClosure>,
+    signed_torus_surfaces: &HashSet<u64>,
     policy: meshing_policy::MeshingPolicy,
 ) -> Result<StepShellMesh, String> {
     // Only a shell with no faces carries nothing to render. Counting
@@ -639,8 +740,18 @@ fn mesh_shell(
     // line after constructing it. The reasons now arrive beside the
     // shell, so a face that produced nothing can say why rather than
     // being inferred from the shape of its absence.
-    let outcome = policy_geometry::wrap_shell_with_closure(shell, policy, closure_map)
-        .robust_triangulation_with_torus_outcome(
+    let mut wrapped = policy_geometry::wrap_shell_with_source_metadata(
+        shell,
+        policy,
+        closure_map,
+        signed_torus_surfaces,
+    );
+    traversal_grid::prepare(&mut wrapped, tolerance);
+    // Repairs must finish before any retry can sample a shared trim.
+    shared_vertex::reconcile(&mut wrapped, tolerance);
+    policy_geometry::trim_linear_edges(&mut wrapped, tolerance);
+    let outcome = ruled_refinement::triangulate(&mut wrapped, tolerance, |shell| {
+        shell.robust_triangulation_with_inverse_retry_outcome(
             tolerance,
             |s: &policy_geometry::PolicySurface| {
                 lattice::lattice_of_with_closure(s.inner(), s.source_closure())
@@ -652,7 +763,9 @@ fn mesh_shell(
             |c: &policy_geometry::PolicyCurve| lattice::cylinder_curve_family_of(c.inner()),
             |s: &policy_geometry::PolicySurface| cone::identify_source_cone_opt(s.inner()),
             |s: &policy_geometry::PolicySurface| torus_deck::identify_source_torus_opt(s.inner()),
-        );
+            |s: &policy_geometry::PolicySurface| s.native_inverse_retry(),
+        )
+    });
     let meshed = outcome.shell;
     // A face that could not be meshed is dropped from the polygon
     // without comment, so count them here while the structure still
@@ -726,19 +839,19 @@ fn mesh_shell(
         *torus_census.entry(tag).or_insert(0) += 1;
     }
     // Per-face polygons, kept with their source provenance and in the
-    // same order `MeshedShape::to_polygon` would merge them, so the
-    // flatten stage reproduces the identical triangle soup while
-    // attaching appearance per face.
+    // same order as the input shell. Refine in the source chart before
+    // applying face orientation and flattening away UVs and adjacency.
     let faces = meshed
         .faces
         .iter()
-        .filter_map(|face| {
-            let surface = face.surface.as_ref()?;
-            let polygon = if face.orientation {
-                surface.clone()
-            } else {
-                surface.inverse()
-            };
+        .zip(&wrapped.faces)
+        .filter_map(|(face, source)| {
+            let mesh = face.surface.as_ref()?;
+            let mut polygon = cylinder_refinement::refine(source.surface.inner(), mesh, tolerance)
+                .unwrap_or_else(|| mesh.clone());
+            if !face.orientation {
+                polygon.invert();
+            }
             Some((face.provenance, polygon))
         })
         .collect();
@@ -760,10 +873,8 @@ fn mesh_shell(
 fn parse_step_table_assembly(
     table: Table,
     timings: &mut Timings,
+    stats: &mut StepImportStats,
 ) -> anyhow::Result<StepAssemblyScene> {
-    let closure_map = lattice::spline_closure_map(&table);
-    let (face_appearances, unresolved_styles) = appearance::resolve_face_appearances(&table);
-
     let assy = table
         .step_assy()
         .map_err(|error| anyhow::anyhow!("failed to build the STEP assembly graph: {error}"))?;
@@ -800,12 +911,79 @@ fn parse_step_table_assembly(
         },
     );
 
+    tessellate_definitions(table, mapped, timings, stats)
+}
+
+/// One-product exports use already placed solid geometry. Keep void shells
+/// with their owning solid; never split a genuine assembly leaf this way.
+fn parse_flat_solids(
+    table: Table,
+    timings: &mut Timings,
+    stats: &mut StepImportStats,
+) -> anyhow::Result<StepAssemblyScene> {
+    let mut mapped = Assembly::<Vec<u64>, PartAttrs, Matrix4, PartAttrs>::new();
+    let root = mapped.create_node(NodeEntity {
+        shape: Vec::new(),
+        attrs: PartAttrs::default(),
+    });
+    let mut solids = table.manifold_solid_brep.iter().collect::<Vec<_>>();
+    solids.sort_by_key(|&(&id, _)| id);
+    for (&id, solid) in solids {
+        let mut shells = Vec::new();
+        let PlaceHolder::Ref(Name::Entity(outer)) = &solid.outer else {
+            anyhow::bail!("solid #{id} has an unresolved outer shell reference");
+        };
+        shells.push(*outer);
+        for boundary in &solid.voids {
+            let PlaceHolder::Ref(Name::Entity(shell)) = boundary else {
+                anyhow::bail!("solid #{id} has an unresolved shell reference");
+            };
+            shells.push(*shell);
+        }
+        let node = mapped.create_node(NodeEntity {
+            shape: shells,
+            attrs: PartAttrs {
+                id: id.to_string(),
+                name: format!("Solid #{id}"),
+                description: String::new(),
+            },
+        });
+        mapped.create_edge(
+            root,
+            node,
+            EdgeEntity {
+                matrix: Matrix4::identity(),
+                attrs: PartAttrs::default(),
+            },
+        );
+    }
+    tessellate_definitions(table, mapped, timings, stats)
+}
+
+fn tessellate_definitions(
+    table: Table,
+    mapped: Assembly<Vec<u64>, PartAttrs, Matrix4, PartAttrs>,
+    timings: &mut Timings,
+    stats: &mut StepImportStats,
+) -> anyhow::Result<StepAssemblyScene> {
+    let closure_map = lattice::spline_closure_map(&table);
+    let signed_torus_surfaces = signed_torus_surface_ids(&table);
+    let (face_appearances, unresolved_styles) = appearance::resolve_face_appearances(&table);
+    let mut structure_errors = Vec::new();
     // Per node (in graph index order): the definition's source shell entity
     // ids. A subassembly node carries none and renders nothing of its own.
     let mut node_names = Vec::with_capacity(mapped.len());
     let mut definition_shells = Vec::with_capacity(mapped.len());
+    let mut terminal_nodes = Vec::with_capacity(mapped.len());
     for node in mapped.all_nodes() {
         node_names.push(node.entity().attrs.name.clone());
+        terminal_nodes.push(node.is_terminal());
+        if node.is_terminal() && node.shape().is_empty() {
+            structure_errors.push(format!(
+                "STEP leaf component '{}' has no definition geometry",
+                node.entity().attrs.name
+            ));
+        }
         definition_shells.push(node.shape().clone());
     }
 
@@ -865,21 +1043,58 @@ fn parse_step_table_assembly(
 
     // Keyed by source shell id: the flatten below looks each definition's
     // shells up directly, instead of rescanning every mesh once per definition.
+    let declared_faces: usize = tasks
+        .iter()
+        .map(|id| {
+            table
+                .shell
+                .get(id)
+                .map(|s| s.cfs_faces.len())
+                .or_else(|| {
+                    table
+                        .oriented_shell
+                        .get(id)
+                        .map(|s| oriented_shell_declared(&table, s))
+                })
+                .unwrap_or(0)
+        })
+        .sum();
     let meshed = converted_ok
         .into_par_iter()
         .map(|(shell_id, declared, shell)| {
             (
                 shell_id,
-                mesh_shell(declared, shell, tolerance, &closure_map, policy),
+                mesh_shell(
+                    declared,
+                    shell,
+                    tolerance,
+                    &closure_map,
+                    &signed_torus_surfaces,
+                    policy,
+                ),
             )
         })
         .collect::<HashMap<_, _>>();
     timings.record("step_tessellate", mesh_started.elapsed());
 
+    let surviving_faces: usize = meshed
+        .values()
+        .filter_map(|mesh| mesh.as_ref().ok())
+        .map(|mesh| {
+            mesh.tally
+                .total
+                .saturating_sub(mesh.tally.unsurfaced + mesh.tally.empty)
+        })
+        .sum();
+    *stats = StepImportStats {
+        declared_faces,
+        lost_faces: declared_faces.saturating_sub(surviving_faces),
+    };
+
     // Flatten per definition, attaching face colours exactly as the flat path
-    // does, and accumulate one loss report across the whole scene. A
-    // definition that tessellates to nothing contributes no geometry and no
-    // geometry slot, so occurrences map to definitions only after this.
+    // does, and accumulate one loss report across the whole scene. Retain
+    // empty source leaves so their occurrences and placements survive, while
+    // omitting internal subassembly nodes that carry no geometry themselves.
     let node_indices = mapped
         .all_nodes()
         .map(|node| node.index())
@@ -892,12 +1107,13 @@ fn parse_step_table_assembly(
     let mut reason_counts: BTreeMap<TessellationFailureReason, usize> = BTreeMap::new();
     let mut torus_census_total: BTreeMap<&'static str, usize> = BTreeMap::new();
     for (definition_index, ids) in definition_shells.iter().enumerate() {
-        if ids.is_empty() {
+        if ids.is_empty() && !terminal_nodes[definition_index] {
             continue;
         }
         let mut positions = Vec::new();
         let mut indices = Vec::new();
         let mut colors = Vec::new();
+        let mut surface_normals = Vec::new();
         for mesh in ids.iter().filter_map(|shell_id| meshed.get(shell_id)) {
             match mesh {
                 Ok(mesh) => {
@@ -908,7 +1124,14 @@ fn parse_step_table_assembly(
                             .and_then(|id| face_appearances.get(&id))
                             .map(|appearance| appearance.color)
                             .unwrap_or([1.0; 4]);
-                        append_polygon(polygon, color, &mut positions, &mut indices, &mut colors);
+                        append_polygon(
+                            polygon,
+                            color,
+                            &mut positions,
+                            &mut indices,
+                            &mut colors,
+                            Some(&mut surface_normals),
+                        );
                     }
                     faces.declared += mesh.tally.declared;
                     faces.total += mesh.tally.total;
@@ -932,11 +1155,17 @@ fn parse_step_table_assembly(
                 "warning: STEP assembly definition '{}' (node #{definition_index}) tessellated to nothing",
                 node_names[definition_index]
             );
-            continue;
+            if !ids.is_empty() {
+                structure_errors.push(format!(
+                    "STEP component '{}' has no surviving geometry",
+                    node_names[definition_index]
+                ));
+            }
         }
         definition_of_node.insert(node_indices[definition_index], definitions.len());
         definitions.push(AssemblyDefinition {
             node_name: node_names[definition_index].clone(),
+            surface_normals,
             soup: (positions, indices, colors),
         });
     }
@@ -949,17 +1178,21 @@ fn parse_step_table_assembly(
         &torus_census_total,
         &unresolved_styles,
     );
-    if definitions.is_empty() {
-        anyhow::bail!("STEP assembly tessellation produced no triangles");
+    if definitions
+        .iter()
+        .all(|definition| definition.soup.1.is_empty())
+    {
+        anyhow::bail!(
+            "STEP assembly tessellation produced no triangles: {} of {} STEP faces were lost",
+            stats.lost_faces,
+            stats.declared_faces
+        );
     }
 
     // One Look Instance per source occurrence, geometry = its definition slot.
     let mut occurrences = Vec::new();
     for top in mapped.top_nodes() {
         for path in mapped.paths_iter(top.index()) {
-            if path.edges().is_empty() {
-                continue;
-            }
             let Some(definition) = definition_of_node.get(&path.terminal_node().index()) else {
                 // An occurrence of a subassembly carries no definition
                 // geometry of its own; its children are separate occurrences.
@@ -980,6 +1213,7 @@ fn parse_step_table_assembly(
         definitions,
         occurrences,
         nodes: node_names.len(),
+        structure_errors,
     })
 }
 
@@ -1150,6 +1384,7 @@ fn append_polygon(
     positions: &mut Vec<[f32; 3]>,
     indices: &mut Vec<u32>,
     colors: &mut Vec<[f32; 4]>,
+    mut normals: Option<&mut Vec<[f32; 3]>>,
 ) {
     let vertices = polygon.positions();
     // The triangle count is known, and these buffers reach tens of megabytes
@@ -1161,11 +1396,29 @@ fn append_polygon(
     indices.reserve(incoming);
     colors.reserve(incoming);
     for face in polygon.tri_faces() {
-        for vertex in face {
-            let point = vertices[vertex.pos];
+        let points = face.map(|vertex| {
+            let p = vertices[vertex.pos];
+            [p.x as f32, p.y as f32, p.z as f32]
+        });
+        // Distinct grid rows in f64 can coincide in the render buffer.
+        // A repeated endpoint contributes no boundary after projection.
+        // Never cull by an area epsilon, which would open thin features.
+        let [a, b, c] = points;
+        if a == b || b == c || c == a {
+            continue;
+        }
+        for (vertex, point) in face.iter().zip(points) {
             indices.push(positions.len() as u32);
-            positions.push([point.x as f32, point.y as f32, point.z as f32]);
+            positions.push(point);
             colors.push(color);
+            if let Some(out) = normals.as_mut() {
+                let normal = vertex
+                    .nor
+                    .and_then(|i| polygon.normals().get(i))
+                    .map(|n| [n.x as f32, n.y as f32, n.z as f32])
+                    .unwrap_or([0.0; 3]);
+                out.push(normal);
+            }
         }
     }
 }
@@ -1181,6 +1434,41 @@ fn describe(failures: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_precision_collapses_only_identical_endpoints() {
+        let mut attributes = StandardAttributes::default();
+        attributes.positions = vec![
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0 + 1e-12, 0.0, 0.0),
+            Point3::new(1.0 + f32::EPSILON as f64, 0.0, 0.0),
+            Point3::new(1.0, 1.0, 0.0),
+        ];
+        let v = |pos| StandardVertex {
+            pos,
+            uv: None,
+            nor: None,
+        };
+        let mesh = PolygonMesh::debug_new(
+            attributes,
+            Faces::from_tri_and_quad_faces(vec![[v(0), v(1), v(3)], [v(1), v(2), v(3)]], vec![]),
+        );
+        let (mut positions, mut indices, mut colors) = (vec![], vec![], vec![]);
+        let mut normals = vec![];
+        append_polygon(
+            &mesh,
+            [1.0; 4],
+            &mut positions,
+            &mut indices,
+            &mut colors,
+            Some(&mut normals),
+        );
+        assert_eq!(normals.len(), 3);
+        assert_eq!(indices, [0, 1, 2]);
+        assert_eq!(positions.len(), 3);
+        assert_ne!(positions[0], positions[1]);
+        assert_eq!(colors.len(), 3);
+    }
 
     /// A metre-scale export is the case an absolute floor got wrong. Onshape
     /// writes `SI_UNIT($, .METRE.)`, so a part 100 mm across has a diameter of

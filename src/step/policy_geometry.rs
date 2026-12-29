@@ -13,7 +13,8 @@
 //! tolerance (or, for surfaces, a minimum circumferential sample count) from
 //! the policy and then delegate to the inner geometry. Truck's own machinery
 //! does the actual subdivision, so the hard cases are handled exactly as
-//! before.
+//! before. A linear spline with a verified interior endpoint also uses its
+//! trimmed parameter interval for sampling.
 //!
 //! The wrappers preserve the inner geometry's identity, so the cylinder/cone
 //! identification callbacks used by the formal recovery routes still see the
@@ -40,10 +41,17 @@
 //! boundaries are all eligible, avoiding a dense-interior/coarse-boundary
 //! mismatch on mixed neighborhoods. Because the whole connected neighborhood
 //! uses one policy per edge, adjacency stays crack-free.
+//! A newly admitted shell containing a source-signed torus can include tori in
+//! that target set only when the entire shell uses these analytic carriers.
+//! Its positive companion tori share the same sampling policy; both native
+//! angular axes receive compatible floors. Shells without signed tori and
+//! mixed sphere/spline shells keep 0.38 torus sampling.
+
+use std::collections::{HashMap, HashSet};
 
 use truck_meshalgo::prelude::{
-    BoundedCurve, BoundedSurface, D2, ParameterDivision1D, ParameterDivision2D, ParameterRange,
-    ParametricCurve, ParametricSurface, ParametricSurface3D, Point3, SPHint2D,
+    BoundedCurve, BoundedSurface, D2, InnerSpace, ParameterDivision1D, ParameterDivision2D,
+    ParameterRange, ParametricCurve, ParametricSurface, ParametricSurface3D, Point3, SPHint2D,
     SearchNearestParameter, SearchParameter, Vector3,
 };
 use truck_stepio::r#in::step_geometry::{Conic3D, Curve3D, ElementarySurface, Surface};
@@ -92,10 +100,69 @@ fn circular_radius(curve: &Curve3D) -> Option<f64> {
     }
 }
 
+/// A two-control-point linear spline can extend beyond the topological
+/// edge. Sampling the full range and then replacing the endpoints can
+/// reverse the first or last segment when the overhang is less than the
+/// display tolerance. Project both vertices onto the affine carrier once
+/// for all incident faces. Require source precision and forward traversal.
+pub(super) fn trim_linear_edges(
+    shell: &mut CompressedShell<Point3, PolicyCurve, PolicySurface>,
+    tol: f64,
+) {
+    let Some(eps) = shell
+        .source_geometric_uncertainty
+        .filter(|&e| e > 0.0 && e < tol)
+    else {
+        return;
+    };
+    for edge in &mut shell.edges {
+        edge.curve.linear_trim = linear_trim(edge, &shell.vertices, eps, tol);
+    }
+}
+
+fn linear_trim(
+    edge: &CompressedEdge<PolicyCurve>,
+    vertices: &[Point3],
+    eps: f64,
+    tol: f64,
+) -> Option<(f64, f64)> {
+    let Curve3D::BSplineCurve(spline) = edge.curve.inner() else {
+        return None;
+    };
+    let &[a, b] = spline.control_points().as_slice() else {
+        return None;
+    };
+    // Beyond mesh tolerance Truck already isolates the source interval.
+    // Leave that path alone, including its sampling on neighboring faces.
+    if spline.degree() != 1
+        || (b - a).magnitude() <= eps
+        || (*vertices.get(edge.vertices.0)? - a).magnitude() > tol
+        || (*vertices.get(edge.vertices.1)? - b).magnitude() > tol
+    {
+        return None;
+    }
+    let (lo, hi) = spline.evaluation_range();
+    let project = |i: usize| {
+        let p = *vertices.get(i)?;
+        if (p - a).magnitude() <= eps {
+            return Some(lo);
+        }
+        if (p - b).magnitude() <= eps {
+            return Some(hi);
+        }
+        let t = (p - a).dot(b - a) / (b - a).magnitude2();
+        let u = lo + (hi - lo) * t;
+        ((0.0..=1.0).contains(&t) && (spline.subs(u) - p).magnitude() <= eps).then_some(u)
+    };
+    let start = project(edge.vertices.0)?;
+    let end = project(edge.vertices.1)?;
+    (start < end && (start > lo || end < hi)).then_some((start, end))
+}
+
 /// A STEP edge curve carrying the meshing policy and a precomputed eligibility
 /// flag.
 ///
-/// Forwards [`ParametricCurve`] / [`BoundedCurve`] unchanged and overrides
+/// Restricts the evaluation range only for [`linear_trim`] and overrides
 /// [`ParameterDivision1D`] to apply the angular floor — but only when
 /// [`eligible`](Self::new) is set, i.e. the edge is a certified circle whose
 /// every incident face is in the target set. Ineligible edges (non-circles,
@@ -106,6 +173,9 @@ pub struct PolicyCurve {
     inner: Curve3D,
     policy: MeshingPolicy,
     eligible: bool,
+    pub(super) retry_tolerance: f64,
+    pub(super) grid: Option<std::sync::Arc<super::traversal_grid::Grid>>,
+    linear_trim: Option<(f64, f64)>,
 }
 
 impl PolicyCurve {
@@ -115,6 +185,9 @@ impl PolicyCurve {
             inner,
             policy,
             eligible,
+            retry_tolerance: f64::INFINITY,
+            grid: None,
+            linear_trim: None,
         }
     }
 
@@ -129,7 +202,10 @@ impl ParametricCurve for PolicyCurve {
     type Vector = Vector3;
     #[inline]
     fn subs(&self, t: f64) -> Self::Point {
-        self.inner.subs(t)
+        self.grid
+            .as_ref()
+            .and_then(|grid| grid.get(t))
+            .unwrap_or_else(|| self.inner.subs(t))
     }
     #[inline]
     fn der(&self, t: f64) -> Self::Vector {
@@ -160,7 +236,8 @@ impl ParametricCurve for PolicyCurve {
 impl BoundedCurve for PolicyCurve {
     #[inline]
     fn evaluation_range(&self) -> (f64, f64) {
-        self.inner.evaluation_range()
+        self.linear_trim
+            .unwrap_or_else(|| self.inner.evaluation_range())
     }
 
     #[inline]
@@ -182,7 +259,8 @@ impl ParameterDivision1D for PolicyCurve {
             // already world-space. Forward unchanged.
             tol
         };
-        self.inner.parameter_division(range, eff)
+        self.inner
+            .parameter_division(range, eff.min(self.retry_tolerance))
     }
 }
 
@@ -193,7 +271,7 @@ impl ParameterDivision1D for PolicyCurve {
 /// unchanged and overrides [`ParameterDivision2D`] to hold the circumferential
 /// direction of cylindrical and conical surfaces to the policy's angular floor
 /// — but only when [`interior_eligible`](Self::new) is set, i.e. the face is a
-/// cylinder/cone whose circular boundaries are all eligible. Otherwise the
+/// cylinder/cone or torus in a recovered analytic shell whose circular boundaries are eligible. Otherwise the
 /// surface divides at the baseline tolerance, preserving the
 /// dense-interior/coarse-boundary match.
 /// A per-axis quotient map from cover (deck-lifted) coordinates to the native
@@ -234,7 +312,7 @@ impl QuotientAxis {
 /// unchanged and overrides [`ParameterDivision2D`] to hold the circumferential
 /// direction of cylindrical and conical surfaces to the policy's angular floor
 /// — but only when [`interior_eligible`](Self::new) is set, i.e. the face is a
-/// cylinder/cone whose circular boundaries are all eligible. Otherwise the
+/// cylinder/cone or torus in a recovered analytic shell whose circular boundaries are eligible. Otherwise the
 /// surface divides at the baseline tolerance, preserving the
 /// dense-interior/coarse-boundary match.
 ///
@@ -262,6 +340,9 @@ pub struct PolicySurface {
     u_quotient: Option<QuotientAxis>,
     /// The cover→native evaluator quotient on the `v` axis, when certified.
     v_quotient: Option<QuotientAxis>,
+    pub(super) ruled_retry: Option<super::ruled_refinement::Sampling>,
+    native_inverse_recovery: bool,
+    native_control_hull: std::sync::OnceLock<Option<(Point3, Point3)>>,
 }
 
 impl PolicySurface {
@@ -274,6 +355,9 @@ impl PolicySurface {
             source_closure: None,
             u_quotient: None,
             v_quotient: None,
+            ruled_retry: None,
+            native_inverse_recovery: false,
+            native_control_hull: std::sync::OnceLock::new(),
         }
     }
 
@@ -307,7 +391,27 @@ impl PolicySurface {
             source_closure,
             u_quotient,
             v_quotient,
+            ruled_retry: None,
+            native_inverse_recovery: false,
+            native_control_hull: std::sync::OnceLock::new(),
         }
+    }
+
+    /// A search-only retry for an ordinary spline whose original trim refused.
+    /// The carrier, lattice and physical boundary samples stay unchanged.
+    pub fn native_inverse_retry(&self) -> Option<Self> {
+        if self.u_quotient.is_some()
+            || self.v_quotient.is_some()
+            || !matches!(
+                self.inner,
+                Surface::BSplineSurface(_) | Surface::NurbsSurface(_)
+            )
+        {
+            return None;
+        }
+        let mut retry = self.clone();
+        retry.native_inverse_recovery = true;
+        Some(retry)
     }
 
     /// The underlying STEP surface, for the identification callbacks.
@@ -342,6 +446,251 @@ impl PolicySurface {
             self.u_quotient.map_or(u, |q| q.map(u)),
             self.v_quotient.map_or(v, |q| q.map(v)),
         )
+    }
+
+    fn inverse_is_in_native_domain(&self, uv: (f64, f64)) -> bool {
+        let ((u0, u1), (v0, v1)) = match &self.inner {
+            Surface::BSplineSurface(s) => BoundedSurface::evaluation_range(s),
+            Surface::NurbsSurface(s) => BoundedSurface::evaluation_range(s),
+            _ => return true,
+        };
+        let in_range = |x: f64, a: f64, b: f64| {
+            let margin = (b - a).abs().max(1.0) * 1.0e-6;
+            x >= a - margin && x <= b + margin
+        };
+        (self.u_quotient.is_some() || in_range(uv.0, u0, u1))
+            && (self.v_quotient.is_some() || in_range(uv.1, v0, v1))
+    }
+
+    /// Preserve the source chart representative whenever the old inverse is
+    /// already accurate. Only a missing or physically inaccurate cone inverse
+    /// needs the analytic recovery; rounding a good root can alter its trim.
+    fn prefer_conical_inverse(
+        &self,
+        point: Point3,
+        hint: SPHint2D,
+        original: Option<(f64, f64)>,
+    ) -> Option<(f64, f64)> {
+        if !matches!(
+            self.inner,
+            Surface::ElementarySurface(ElementarySurface::ConicalSurface(_))
+        ) {
+            return original;
+        }
+        if original.is_some_and(|uv| {
+            (self.inner.subs(uv.0, uv.1) - point).magnitude() <= truck_meshalgo::prelude::TOLERANCE
+        }) {
+            return original;
+        }
+        self.conical_inverse(point, hint).or(original)
+    }
+
+    fn conical_inverse(&self, point: Point3, hint: SPHint2D) -> Option<(f64, f64)> {
+        use truck_meshalgo::prelude::{SquareMatrix, Transform};
+        let Surface::ElementarySurface(ElementarySurface::ConicalSurface(processor)) = &self.inner
+        else {
+            return None;
+        };
+        let local = processor.transform().invert()?.transform_point(point);
+        let cone = processor.entity();
+        let line = cone.entity_curve();
+        let axis = cone.axis();
+        let dz = (line.1 - line.0).dot(axis);
+        if !dz.is_finite() || dz.abs() <= f64::EPSILON * (line.1 - line.0).magnitude() {
+            return None;
+        }
+        // The axial coordinate of a straight conical generator determines its
+        // parameter uniquely. Solving its folded radial projection with Newton
+        // can instead settle on the opposite nappe after an apex hint.
+        let u = (local - line.0).dot(axis) / dz;
+        let radial = |p: Point3| {
+            let r = p - cone.origin();
+            r - r.dot(axis) * axis
+        };
+        let a = radial(line.0 + (line.1 - line.0) * u);
+        let b = radial(local);
+        let v = if a.magnitude2() <= truck_meshalgo::prelude::TOLERANCE.powi(2)
+            && b.magnitude2() <= truck_meshalgo::prelude::TOLERANCE.powi(2)
+        {
+            match (hint, processor.orientation()) {
+                (SPHint2D::Parameter(_, v), true) | (SPHint2D::Parameter(v, _), false) => v,
+                _ => 0.0,
+            }
+        } else {
+            a.cross(b).dot(axis).atan2(a.dot(b))
+        };
+        let uv = if processor.orientation() {
+            (u, v)
+        } else {
+            (v, u)
+        };
+        (u.is_finite()
+            && v.is_finite()
+            && (self.inner.subs(uv.0, uv.1) - point).magnitude()
+                <= truck_meshalgo::prelude::TOLERANCE)
+            .then_some(uv)
+    }
+
+    fn native_control_hull_distance(&self, point: Point3) -> Option<f64> {
+        let (min, max) = (*self
+            .native_control_hull
+            .get_or_init(|| self.compute_native_control_hull()))?;
+        Some(
+            (0..3)
+                .map(|axis| {
+                    let delta = (min[axis] - point[axis])
+                        .max(point[axis] - max[axis])
+                        .max(0.0);
+                    delta * delta
+                })
+                .sum::<f64>()
+                .sqrt(),
+        )
+    }
+
+    fn compute_native_control_hull(&self) -> Option<(Point3, Point3)> {
+        let points: Vec<Point3> = match &self.inner {
+            Surface::BSplineSurface(s) => s.control_points().iter().flatten().copied().collect(),
+            Surface::NurbsSurface(s) => {
+                let controls = s.control_points().iter().flatten();
+                if controls.clone().any(|p| !p.w.is_finite() || p.w <= 0.0) {
+                    return None;
+                }
+                controls
+                    .map(|p| Point3::new(p.x / p.w, p.y / p.w, p.z / p.w))
+                    .collect()
+            }
+            _ => return None,
+        };
+        if points.is_empty()
+            || points
+                .iter()
+                .any(|p| !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite())
+        {
+            return None;
+        }
+        let mut min = points[0];
+        let mut max = min;
+        for p in points {
+            for axis in 0..3 {
+                min[axis] = min[axis].min(p[axis]);
+                max[axis] = max[axis].max(p[axis]);
+            }
+        }
+        Some((min, max))
+    }
+
+    fn inverse_is_strictly_native(&self, uv: (f64, f64)) -> bool {
+        let ((u0, u1), (v0, v1)) = match &self.inner {
+            Surface::BSplineSurface(s) => BoundedSurface::evaluation_range(s),
+            Surface::NurbsSurface(s) => BoundedSurface::evaluation_range(s),
+            _ => return true,
+        };
+        uv.0 >= u0 && uv.0 <= u1 && uv.1 >= v0 && uv.1 <= v1
+    }
+
+    fn inverse_has_regular_jacobian(&self, uv: (f64, f64), spans: (f64, f64)) -> bool {
+        // Normalize derivatives to the native domain, so the rank decision is
+        // invariant to carrier units and independent parameter rescaling.
+        // A nearly collapsed edge has many indistinguishable inverses; choosing
+        // another root there can change trim order without moving its point.
+        let du = self.inner.uder(uv.0, uv.1) * spans.0;
+        let dv = self.inner.vder(uv.0, uv.1) * spans.1;
+        let scale = du.magnitude2() + dv.magnitude2();
+        let area2 = du.cross(dv).magnitude2();
+        scale.is_finite() && area2.is_finite() && area2 > 64.0 * f64::EPSILON * scale * scale
+    }
+
+    fn prefer_native_inverse(&self, point: Point3, uv: (f64, f64), trials: usize) -> (f64, f64) {
+        if self.u_quotient.is_some()
+            || self.v_quotient.is_some()
+            || self.inverse_is_in_native_domain(uv)
+        {
+            return uv;
+        }
+        // An exterior Newton root can realize the boundary point while its
+        // extrapolated chart produces unrelated interior geometry. Prefer an
+        // equally accurate native-domain root, without rejecting legacy faces
+        // for which the source admits only an exterior inverse.
+        let residual = (self.inner.subs(uv.0, uv.1) - point).magnitude();
+        // On the active knot domain, polynomial splines and positive-weight
+        // rational splines lie in their control hull. A point farther from
+        // that hull than the accepted residual cannot have a qualifying root.
+        // New roots must be strictly native for this bound to apply; the
+        // existing padded-domain acceptance of the original root is unchanged.
+        if self
+            .native_control_hull_distance(point)
+            .is_some_and(|distance| distance > residual + truck_meshalgo::prelude::TOLERANCE)
+        {
+            return uv;
+        }
+        let ((u0, u1), (v0, v1)) = match &self.inner {
+            Surface::BSplineSurface(s) => BoundedSurface::evaluation_range(s),
+            Surface::NurbsSurface(s) => BoundedSurface::evaluation_range(s),
+            _ => return uv,
+        };
+        if ![u0, u1, v0, v1].iter().all(|x| x.is_finite()) || u1 <= u0 || v1 <= v0 {
+            return uv;
+        }
+        let spans = (u1 - u0, v1 - v0);
+        if !self.inverse_has_regular_jacobian(uv, spans) {
+            return uv;
+        }
+        // Keep the original inverse as a locality hint, but start Newton on
+        // the native chart. Only the starting guess is projected: the result
+        // must independently satisfy the domain and physical residual checks.
+        // A central start is a cheap second attempt. These two starts need not
+        // reach another turn of a long spline strip, so failure must still
+        // admit the native presearch and the source knot-span cells below.
+        let seeds = [
+            (uv.0.clamp(u0, u1), uv.1.clamp(v0, v1)),
+            ((u0 + u1) / 2.0, (v0 + v1) / 2.0),
+        ];
+        let original_normal =
+            (self.inner.uder(uv.0, uv.1) * spans.0).cross(self.inner.vder(uv.0, uv.1) * spans.1);
+        let try_hint = |hint, preserve_orientation: bool| {
+            let candidate = self
+                .inner
+                .search_parameter(point, hint, trials)
+                .or_else(|| self.inner.search_nearest_parameter(point, hint, trials));
+            if let Some(candidate) = candidate {
+                if self.inverse_is_strictly_native(candidate)
+                    && (self.inner.subs(candidate.0, candidate.1) - point).magnitude()
+                        <= residual + truck_meshalgo::prelude::TOLERANCE
+                    && self.inverse_has_regular_jacobian(candidate, spans)
+                    && (!preserve_orientation
+                        || original_normal.dot(
+                            (self.inner.uder(candidate.0, candidate.1) * spans.0)
+                                .cross(self.inner.vder(candidate.0, candidate.1) * spans.1),
+                        ) > 0.0)
+                {
+                    return Some(candidate);
+                }
+            }
+            None
+        };
+        if let Some(candidate) = seeds
+            .into_iter()
+            .find_map(|seed| try_hint(Some(seed), false))
+        {
+            return candidate;
+        }
+        // A successful trim owns its existing chart. Remote roots become
+        // eligible only on the kernel's typed, failed-face retry path.
+        if !self.native_inverse_recovery {
+            return uv;
+        }
+        // Build the broader starts only after the local attempts fail. Keep
+        // the same residual, native-domain and Jacobian requirements: the
+        // fallback finds a chart representative, never moves a source point.
+        // Unlike the established local starts, a remote cell can lie on a
+        // different regular sheet of a folded carrier. Equal positions and
+        // full-rank derivatives do not authorize reversing that sheet's
+        // orientation; preserve the original normal hemisphere here.
+        std::iter::once(None)
+            .chain(self.inner.search_parameter_seeds().into_iter().map(Some))
+            .find_map(|hint| try_hint(hint, true))
+            .unwrap_or(uv)
     }
 
     /// Whether a final parameter-inverse result is a valid representative.
@@ -473,6 +822,9 @@ impl ParameterDivision2D for PolicySurface {
         range: ((f64, f64), (f64, f64)),
         tol: f64,
     ) -> (Vec<f64>, Vec<f64>) {
+        if let Some(sampling) = self.ruled_retry {
+            return sampling.division(&self.inner, range, tol);
+        }
         // A source-certified periodic spline axis must be subdivided in one
         // locally coherent physical chart — its native fundamental domain — or
         // the recursive bilinear error estimator reads seam-adjacent corners as
@@ -498,7 +850,21 @@ impl ParameterDivision2D for PolicySurface {
         // the angular floor then lifts the circumferential count if the linear
         // term left it below the policy's proportional share of a revolution.
         let capped_tol = tol.min(self.policy.maximum_absolute_deflection);
-        let (udiv, vdiv) = self.inner.parameter_division(range, capped_tol);
+        let (mut udiv, mut vdiv) = self.inner.parameter_division(range, capped_tol);
+        if matches!(
+            self.inner,
+            Surface::ElementarySurface(ElementarySurface::ToroidalSurface(_))
+        ) {
+            // Only tori in recovered analytic shells can be eligible here. Both native angular
+            // axes must follow their refined shared circular boundaries.
+            for (division, (min, max)) in [(&mut udiv, range.0), (&mut vdiv, range.1)] {
+                let needed = self.policy.surface_floor_segments(max - min);
+                if needed >= 2 && division.len() < needed {
+                    *division = uniform_linspace(min, max, needed);
+                }
+            }
+            return (udiv, vdiv);
+        }
         let (v_min, v_max) = range.1;
         let needed = self.policy.surface_floor_segments(v_max - v_min);
         if needed >= 2 && vdiv.len() < needed {
@@ -596,9 +962,13 @@ impl SearchParameter<D2> for PolicySurface {
         // axis (e.g. `u = 3.63` for a true `u = 0.765` on `[0,1]`). Rejecting the
         // final result here lets the existing fallback chain (hintless /
         // structural seeds) find the in-domain root; it never clamps an exterior
-        // value onto the boundary. Ordinary splines with no certified quotient
-        // pass straight through (`accept_inverse_result` applies no bound).
-        let uv = self.inner.search_parameter(point, hint, trials)?;
+        // value onto the boundary. For an ordinary spline, prefer an equally
+        // accurate native root before retaining the legacy result
+        // (`accept_inverse_result` applies no bound).
+        let hint = hint.into();
+        let original = self.inner.search_parameter(point, hint, trials);
+        let uv = self.prefer_conical_inverse(point, hint, original)?;
+        let uv = self.prefer_native_inverse(point, uv, trials);
         self.accept_inverse_result(uv).then_some(uv)
     }
     // Forward the structure-derived seeds (e.g. a B-spline's knot-span starts)
@@ -621,7 +991,10 @@ impl SearchNearestParameter<D2> for PolicySurface {
         hint: H,
         trials: usize,
     ) -> Option<(f64, f64)> {
-        let uv = self.inner.search_nearest_parameter(point, hint, trials)?;
+        let hint = hint.into();
+        let original = self.inner.search_nearest_parameter(point, hint, trials);
+        let uv = self.prefer_conical_inverse(point, hint, original)?;
+        let uv = self.prefer_native_inverse(point, uv, trials);
         self.accept_inverse_result(uv).then_some(uv)
     }
 }
@@ -648,7 +1021,46 @@ struct Eligibility {
 }
 
 impl Eligibility {
+    #[cfg(test)]
     fn compute(shell: &CompressedShell<Point3, Curve3D, Surface>) -> Self {
+        Self::with_signed_tori(shell, &HashSet::new())
+    }
+
+    fn with_signed_tori(
+        shell: &CompressedShell<Point3, Curve3D, Surface>,
+        signed_torus_surfaces: &HashSet<u64>,
+    ) -> Self {
+        // A signed torus makes this shell newly admissible. Refine its whole
+        // analytic torus neighborhood, including positive companion carriers;
+        // refining only the signed face leaves their shared outer outline at
+        // the coarse assembly tolerance. Mixed spline/sphere shells keep the
+        // old sampling because their triangulation is density-sensitive.
+        let recovered_analytic_shell = shell.faces.iter().any(|face| {
+            face.provenance
+                .surface_id
+                .is_some_and(|id| signed_torus_surfaces.contains(&id.get()))
+                && matches!(
+                    face.surface,
+                    Surface::ElementarySurface(ElementarySurface::ToroidalSurface(_))
+                )
+        }) && shell.faces.iter().all(|face| {
+            is_target_surface(&face.surface)
+                || matches!(
+                    face.surface,
+                    Surface::ElementarySurface(ElementarySurface::ToroidalSurface(_))
+                )
+        });
+        let recovered_torus_faces: Vec<bool> = shell
+            .faces
+            .iter()
+            .map(|face| {
+                recovered_analytic_shell
+                    && matches!(
+                        face.surface,
+                        Surface::ElementarySurface(ElementarySurface::ToroidalSurface(_))
+                    )
+            })
+            .collect();
         // Map each edge index to the faces that reference it. A face references
         // an edge once per boundary loop occurrence; collecting duplicates is
         // harmless for the all-targets check.
@@ -672,17 +1084,18 @@ impl Eligibility {
                 if circular_radius(&edge.curve).is_none() {
                     return false;
                 }
-                edge_faces[e]
-                    .iter()
-                    .all(|&f| is_target_surface(&shell.faces[f].surface))
+                edge_faces[e].iter().all(|&f| {
+                    is_target_surface(&shell.faces[f].surface) || recovered_torus_faces[f]
+                })
             })
             .collect();
 
         let face_interior_eligible: Vec<bool> = shell
             .faces
             .iter()
-            .map(|face| {
-                if !is_revolved_target(&face.surface) {
+            .enumerate()
+            .map(|(f, face)| {
+                if !is_revolved_target(&face.surface) && !recovered_torus_faces[f] {
                     return false;
                 }
                 // The interior floor applies only when every circular boundary
@@ -722,12 +1135,12 @@ pub fn wrap_shell(
     shell: CompressedShell<Point3, Curve3D, Surface>,
     policy: MeshingPolicy,
 ) -> CompressedShell<Point3, PolicyCurve, PolicySurface> {
-    wrap_shell_with_closure(shell, policy, &std::collections::HashMap::new())
+    wrap_shell_with_closure(shell, policy, &HashMap::new())
 }
 
 /// As [`wrap_shell`], additionally attaching each face's source-declared
-/// spline-axis closure, keyed by the STEP surface entity id its provenance
-/// names (`face.provenance.surface_id`).
+/// spline-axis closure, keyed by the STEP face definition or surface entity
+/// id its provenance names. Face entries account for converted parameter axes.
 ///
 /// The closure map is built by the composition layer from the STEP table
 /// ([`crate::step::lattice::spline_closure_map`]); this wrapper only carries the
@@ -737,9 +1150,22 @@ pub fn wrap_shell(
 pub fn wrap_shell_with_closure(
     shell: CompressedShell<Point3, Curve3D, Surface>,
     policy: MeshingPolicy,
-    closure_map: &std::collections::HashMap<u64, SplineAxisClosure>,
+    closure_map: &HashMap<u64, SplineAxisClosure>,
 ) -> CompressedShell<Point3, PolicyCurve, PolicySurface> {
-    let eligibility = Eligibility::compute(&shell);
+    wrap_shell_with_source_metadata(shell, policy, closure_map, &HashSet::new())
+}
+
+/// Carry source closure and signed-major torus identity into the shared policy.
+/// Newly admitted, entirely analytic shells containing a signed torus use the
+/// same angular floor on their torus carriers and stable neighboring faces.
+/// Other torus neighborhoods keep 0.38 sampling.
+pub fn wrap_shell_with_source_metadata(
+    shell: CompressedShell<Point3, Curve3D, Surface>,
+    policy: MeshingPolicy,
+    closure_map: &HashMap<u64, SplineAxisClosure>,
+    signed_torus_surfaces: &HashSet<u64>,
+) -> CompressedShell<Point3, PolicyCurve, PolicySurface> {
+    let eligibility = Eligibility::with_signed_tori(&shell, signed_torus_surfaces);
     CompressedShell {
         vertices: shell.vertices,
         edges: shell
@@ -758,8 +1184,13 @@ pub fn wrap_shell_with_closure(
             .map(|(f, face)| {
                 let closure = face
                     .provenance
-                    .surface_id
-                    .and_then(|id| closure_map.get(&id.get()).copied());
+                    .definition_id
+                    .and_then(|id| closure_map.get(&id.get()).copied())
+                    .or_else(|| {
+                        face.provenance
+                            .surface_id
+                            .and_then(|id| closure_map.get(&id.get()).copied())
+                    });
                 CompressedFace {
                     boundaries: face.boundaries,
                     orientation: face.orientation,
@@ -787,6 +1218,131 @@ mod quotient_tests {
     use truck_geometry::prelude::{BSplineSurface, KnotVec, Point3};
     use truck_meshalgo::prelude::{InnerSpace, ParametricSurface};
 
+    #[test]
+    fn linear_spline_samples_cannot_double_back_past_a_trim_vertex() {
+        use truck_stepio::r#in::step_geometry::{BSplineCurve, KnotVec};
+        use truck_topology::compress::CompressedEdge;
+        let point = |x| Point3::new(x, 0.0, 0.0);
+        let shell = CompressedShell {
+            vertices: vec![point(0.0), point(0.92)],
+            edges: vec![CompressedEdge {
+                vertices: (0, 1),
+                curve: Curve3D::BSplineCurve(BSplineCurve::new(
+                    KnotVec::bezier_knot(1),
+                    vec![point(0.0), point(1.0)],
+                )),
+            }],
+            faces: vec![],
+            source_geometric_uncertainty: Some(1.0e-5),
+        };
+        let mut wrapped = wrap_shell(shell, MeshingPolicy::DEFAULT);
+        trim_linear_edges(&mut wrapped, 0.1);
+        let curve = &wrapped.edges[0].curve;
+        // A coarse display tolerance accepts the evaluator end and replaces
+        // the last sample with 0.92. The preceding 15/16 sample overshoots.
+        let (lo, hi) = curve.evaluation_range();
+        assert!(curve.subs(lo + (hi - lo) * 15.0 / 16.0).x < 0.92);
+        assert!((curve.subs(hi).x - 0.92).abs() < 1e-10);
+    }
+
+    #[test]
+    fn torus_and_sphere_boundaries_keep_038_sampling() {
+        use truck_geometry::prelude::{Matrix4, Sphere, Torus};
+        use truck_stepio::r#in::step_geometry::{
+            Processor, Sphere as StepSphere, TrimmedCurve, UnitCircle,
+        };
+        let circle = Curve3D::Conic(Conic3D::Circle(Processor::with_transform(
+            TrimmedCurve::new(UnitCircle::new(), (0.0, std::f64::consts::TAU)),
+            Matrix4::from_scale(4.25),
+        )));
+        let torus = Surface::ElementarySurface(ElementarySurface::ToroidalSurface(Processor::new(
+            Torus::new(Point3::new(0.0, 0.0, 0.0), 3.75, 0.5),
+        )));
+        let mut shell = CompressedShell {
+            vertices: vec![Point3::new(4.25, 0.0, 0.0)],
+            edges: vec![CompressedEdge {
+                vertices: (0, 0),
+                curve: circle,
+            }],
+            faces: vec![CompressedFace {
+                boundaries: vec![vec![(0, true).into()]],
+                orientation: true,
+                surface: torus,
+                provenance: Default::default(),
+            }],
+            source_geometric_uncertainty: None,
+        };
+        let eligibility = Eligibility::compute(&shell);
+        assert!(!eligibility.edge_eligible[0]);
+        assert!(!eligibility.face_interior_eligible[0]);
+        let wrapped = wrap_shell(shell.clone(), MeshingPolicy::DEFAULT);
+        let range = (0.0, std::f64::consts::TAU);
+        assert_eq!(
+            wrapped.edges[0].curve.parameter_division(range, 1.0),
+            shell.edges[0].curve.parameter_division(range, 1.0),
+        );
+        let range = (range, range);
+        assert_eq!(
+            wrapped.faces[0].surface.parameter_division(range, 1.0),
+            shell.faces[0].surface.parameter_division(range, 1.0),
+        );
+        // Source provenance enables the floor for a newly admitted analytic
+        // shell, preserving its canonical shared edges.
+        shell.faces[0].provenance.surface_id =
+            Some(truck_topology::compress::SourceEntityId::new(7));
+        let signed = wrap_shell_with_source_metadata(
+            shell.clone(),
+            MeshingPolicy::DEFAULT,
+            &HashMap::new(),
+            &HashSet::from([7]),
+        );
+        let (parameters, _) = signed.edges[0].curve.parameter_division(range.0, 1.0);
+        assert!(parameters.len() - 1 >= MeshingPolicy::DEFAULT.angular_floor_segments());
+        let (u, v) = signed.faces[0].surface.parameter_division(range, 1.0);
+        assert!(u.len() >= MeshingPolicy::DEFAULT.angular_floor_segments());
+        assert!(v.len() >= MeshingPolicy::DEFAULT.angular_floor_segments());
+        // A positive companion torus in this recovered shell uses the same
+        // floor. Without a source-signed carrier the identical shell retains
+        // baseline sampling.
+        let mut companion = shell.faces[0].clone();
+        companion.provenance.surface_id = Some(truck_topology::compress::SourceEntityId::new(8));
+        shell.faces.push(companion);
+        assert!(
+            Eligibility::with_signed_tori(&shell, &HashSet::from([7]))
+                .face_interior_eligible
+                .iter()
+                .all(|eligible| *eligible)
+        );
+        assert!(
+            Eligibility::compute(&shell)
+                .face_interior_eligible
+                .iter()
+                .all(|eligible| !eligible)
+        );
+        shell.faces[0].surface = Surface::ElementarySurface(ElementarySurface::Sphere(
+            Processor::new(StepSphere(Sphere::new(Point3::new(0.0, 0.0, 0.0), 4.25))),
+        ));
+        assert!(!Eligibility::compute(&shell).edge_eligible[0]);
+        let mixed = Eligibility::with_signed_tori(&shell, &HashSet::from([8]));
+        assert!(!mixed.edge_eligible[0]);
+        assert!(!mixed.face_interior_eligible[1]);
+        shell.faces[0].surface = closed_v_spline();
+        let mixed_spline = wrap_shell_with_source_metadata(
+            shell.clone(),
+            MeshingPolicy::DEFAULT,
+            &HashMap::new(),
+            &HashSet::from([8]),
+        );
+        assert_eq!(
+            mixed_spline.edges[0].curve.parameter_division(range.0, 1.0),
+            shell.edges[0].curve.parameter_division(range.0, 1.0)
+        );
+        assert_eq!(
+            mixed_spline.faces[1].surface.parameter_division(range, 1.0),
+            shell.faces[1].surface.parameter_division(range, 1.0)
+        );
+    }
+
     /// A degree-2 clamped spline over `[0,1]^2` whose `v` direction is a
     /// genuinely closed strip (last control row == first, penultimate row the
     /// reflection `2*P0 - P1`), so a source-closed `v` declaration certifies a
@@ -806,6 +1362,352 @@ mod quotient_tests {
             column(0.7, 1.5),
         ];
         Surface::BSplineSurface(BSplineSurface::new(knots, control_points))
+    }
+
+    #[test]
+    fn conical_recovery_respects_scaled_transformed_and_inverted_carriers() {
+        use truck_geometry::prelude::{Line, Processor, RevolutedCurve};
+        use truck_meshalgo::prelude::Invertible;
+        for scale in [0.001, 1.0, 1000.0] {
+            for inverted in [false, true] {
+                let entity = RevolutedCurve::by_revolution(
+                    Line(Point3::new(-0.4, 0.0, -1.4), Point3::new(2.4, 0.0, 0.2)),
+                    Point3::new(0.0, 0.0, 0.0),
+                    Vector3::unit_z(),
+                );
+                let transform = truck_meshalgo::prelude::Matrix4::from_translation(Vector3::new(
+                    7.0, -4.0, 11.0,
+                )) * truck_meshalgo::prelude::Matrix4::from_angle_y(
+                    truck_meshalgo::prelude::Rad(0.37),
+                ) * truck_meshalgo::prelude::Matrix4::from_nonuniform_scale(
+                    scale,
+                    scale * 1.5,
+                    scale * 0.75,
+                );
+                let mut processor = Processor::with_transform(entity, transform);
+                if inverted {
+                    processor.invert();
+                }
+                let wrapped = PolicySurface::new(
+                    Surface::ElementarySurface(ElementarySurface::ConicalSurface(processor)),
+                    MeshingPolicy::DEFAULT,
+                    false,
+                );
+                let (uv, hint) = if inverted {
+                    ((0.4, 0.19), (std::f64::consts::PI, 1.0 / 7.0))
+                } else {
+                    ((0.19, 0.4), (1.0 / 7.0, std::f64::consts::PI))
+                };
+                let point = wrapped.subs(uv.0, uv.1);
+                for inverse in [
+                    wrapped.search_parameter(point, hint, 100),
+                    wrapped.search_nearest_parameter(point, hint, 100),
+                ] {
+                    let inverse = inverse.expect("a transformed on-carrier point is recoverable");
+                    assert!(
+                        (wrapped.subs(inverse.0, inverse.1) - point).magnitude()
+                            <= truck_meshalgo::prelude::TOLERANCE
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn conical_recovery_keeps_off_carrier_nearest_fallback() {
+        use truck_geometry::prelude::{Line, Processor, RevolutedCurve};
+        let wrapped = PolicySurface::new(
+            Surface::ElementarySurface(ElementarySurface::ConicalSurface(Processor::new(
+                RevolutedCurve::by_revolution(
+                    Line(Point3::new(-0.4, 0.0, -1.4), Point3::new(2.4, 0.0, 0.2)),
+                    Point3::new(0.0, 0.0, 0.0),
+                    Vector3::unit_z(),
+                ),
+            ))),
+            MeshingPolicy::DEFAULT,
+            false,
+        );
+        let point = wrapped.subs(0.8, 0.4) + Vector3::new(0.0, 0.0, 0.1);
+        let original = wrapped
+            .inner
+            .search_nearest_parameter(point, (0.8, 0.4), 100);
+        assert!(original.is_some());
+        assert!(wrapped.conical_inverse(point, (0.8, 0.4).into()).is_none());
+        assert_eq!(
+            wrapped.search_nearest_parameter(point, (0.8, 0.4), 100),
+            original
+        );
+    }
+
+    #[test]
+    fn accurate_conical_inverse_keeps_the_existing_chart_representative() {
+        use truck_geometry::prelude::{Line, Processor, RevolutedCurve};
+        let cone = Processor::new(RevolutedCurve::by_revolution(
+            Line(Point3::new(-0.4, 0.0, -1.4), Point3::new(2.4, 0.0, 0.2)),
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::unit_z(),
+        ));
+        let wrapped = PolicySurface::new(
+            Surface::ElementarySurface(ElementarySurface::ConicalSurface(cone)),
+            MeshingPolicy::DEFAULT,
+            false,
+        );
+        for u in [0.2, 0.37, 0.8] {
+            for v in [-2.7, -0.6, 0.6, 2.7] {
+                let point = wrapped.subs(u, v);
+                let original = wrapped
+                    .inner
+                    .search_nearest_parameter(point, (u, v), 100)
+                    .unwrap();
+                assert!(
+                    (wrapped.subs(original.0, original.1) - point).magnitude()
+                        <= truck_meshalgo::prelude::TOLERANCE
+                );
+                let actual = wrapped
+                    .search_nearest_parameter(point, (u, v), 100)
+                    .unwrap();
+                assert_eq!(
+                    actual, original,
+                    "an accurate chart representative must not be replaced"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn conical_inverse_from_apex_hint_keeps_boundary_point_on_carrier() {
+        use truck_geometry::prelude::{Line, Processor, RevolutedCurve};
+        let cone = Processor::new(RevolutedCurve::by_revolution(
+            Line(Point3::new(-0.4, 0.0, -1.4), Point3::new(2.4, 0.0, 0.2)),
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::unit_z(),
+        ));
+        let wrapped = PolicySurface::new(
+            Surface::ElementarySurface(ElementarySurface::ConicalSurface(cone)),
+            MeshingPolicy::DEFAULT,
+            false,
+        );
+        let point = wrapped.subs(0.19, 0.0);
+        let inverse = wrapped
+            .search_nearest_parameter(point, (1.0 / 7.0, std::f64::consts::PI), 100)
+            .expect("a regular point on the cone has an inverse");
+        assert!(
+            (wrapped.subs(inverse.0, inverse.1) - point).magnitude() < 1.0e-6,
+            "an apex hint selected the wrong nappe: {inverse:?}"
+        );
+    }
+
+    #[test]
+    fn ordinary_spline_inverse_prefers_native_root_over_extrapolated_root() {
+        // x(u) = u - 0.1*u^3 is regular on [0,1], but its extrapolation
+        // returns to the same point beyond u=3. The hint must not turn that
+        // exterior root into a chart spanning the extrapolated carrier.
+        let knots = (KnotVec::bezier_knot(3), KnotVec::bezier_knot(1));
+        let controls = [0.0, 1.0 / 3.0, 2.0 / 3.0, 0.9]
+            .into_iter()
+            .map(|x| vec![Point3::new(x, 0.0, 0.0), Point3::new(x, 1.0, 0.0)])
+            .collect();
+        let inner = Surface::BSplineSurface(BSplineSurface::new(knots, controls));
+        let point = inner.subs(0.25, 0.5);
+        let wrapped = PolicySurface::with_closure(
+            inner,
+            MeshingPolicy::DEFAULT,
+            false,
+            Some(SplineAxisClosure::OPEN),
+        );
+        let uv = wrapped
+            .search_parameter(point, (3.0, 0.5), 100)
+            .expect("an in-domain root exists");
+        assert!((0.0..=1.0).contains(&uv.0), "escaped native domain: {uv:?}");
+        assert!((wrapped.subs(uv.0, uv.1) - point).magnitude() < 1.0e-6);
+    }
+
+    #[test]
+    fn ordinary_spline_inverse_finds_native_cell_on_multi_turn_strip() {
+        // Authored eight-turn helical strip: a translation by 0.1*u in z
+        // gives each physical point an exact exterior representative one
+        // turn earlier. The clamped old hint and the domain midpoint both
+        // find another turn; the native inverse lies in a remote knot cell.
+        let k = 4.0 * (2.0_f64.sqrt() - 1.0) / 3.0;
+        let quarters = [
+            [(1.0, 0.0), (1.0, k), (k, 1.0), (0.0, 1.0)],
+            [(0.0, 1.0), (-k, 1.0), (-1.0, k), (-1.0, 0.0)],
+            [(-1.0, 0.0), (-1.0, -k), (-k, -1.0), (0.0, -1.0)],
+            [(0.0, -1.0), (k, -1.0), (1.0, -k), (1.0, 0.0)],
+        ];
+        let mut points = Vec::new();
+        for segment in 0..32 {
+            for j in 0..3 {
+                let (x, y) = quarters[segment % 4][j];
+                points.push(Point3::new(x, y, (segment as f64 + j as f64 / 3.0) / 4.0));
+            }
+        }
+        points.push(Point3::new(1.0, 0.0, 8.0));
+        let mut knots = vec![0.0; 4];
+        for segment in 1..32 {
+            knots.extend([segment as f64 / 32.0; 3]);
+        }
+        knots.extend([1.0; 4]);
+        let rows = [0.0, 0.1]
+            .into_iter()
+            .map(|offset| {
+                points
+                    .iter()
+                    .map(|p| Point3::new(p.x, p.y, p.z + offset))
+                    .collect()
+            })
+            .collect();
+        let wrapped = PolicySurface::with_closure(
+            Surface::BSplineSurface(BSplineSurface::new(
+                (KnotVec::bezier_knot(1), KnotVec::from(knots)),
+                rows,
+            )),
+            MeshingPolicy::DEFAULT,
+            false,
+            Some(SplineAxisClosure::OPEN),
+        );
+        let native = (0.4, 0.82);
+        let exterior = (10.4, native.1 - 0.125);
+        let point = wrapped.subs(native.0, native.1);
+        assert!((wrapped.subs(exterior.0, exterior.1) - point).magnitude() < 1.0e-10);
+        assert_eq!(
+            wrapped.prefer_native_inverse(point, exterior, 100),
+            exterior,
+            "a face without a topology refusal changed its remote chart"
+        );
+        let wrapped = wrapped
+            .native_inverse_retry()
+            .expect("ordinary spline retry");
+        let actual = wrapped.prefer_native_inverse(point, exterior, 100);
+        assert!(
+            wrapped.inverse_is_in_native_domain(actual),
+            "native inverse missed: {actual:?}"
+        );
+        assert!((wrapped.subs(actual.0, actual.1) - point).magnitude() < 1.0e-6);
+    }
+
+    #[test]
+    fn ordinary_spline_remote_native_root_preserves_sheet_orientation() {
+        // The same physical point lies on two sheets of an authored folded
+        // helical strip. A remote native root reverses the regular carrier
+        // normal. A broad inverse fallback must preserve the original sheet
+        // when it lacks topological authority to select that other sheet.
+        let k = 4.0 * (2.0_f64.sqrt() - 1.0) / 3.0;
+        let quarters = [
+            [(1.0, 0.0), (1.0, k), (k, 1.0), (0.0, 1.0)],
+            [(0.0, 1.0), (-k, 1.0), (-1.0, k), (-1.0, 0.0)],
+            [(-1.0, 0.0), (-1.0, -k), (-k, -1.0), (0.0, -1.0)],
+            [(0.0, -1.0), (k, -1.0), (1.0, -k), (1.0, 0.0)],
+        ];
+        let mut points = Vec::new();
+        for segment in 0..32 {
+            for j in 0..3 {
+                let (x, y) = quarters[segment % 4][j];
+                points.push(Point3::new(x, y, (segment as f64 + j as f64 / 3.0) / 4.0));
+            }
+        }
+        points.push(Point3::new(1.0, 0.0, 8.0));
+        let mut knots = vec![0.0; 4];
+        for segment in 1..32 {
+            knots.extend([segment as f64 / 32.0; 3]);
+        }
+        knots.extend([1.0; 4]);
+        let rows = [0.0, 0.0, 1.0]
+            .into_iter()
+            .map(|offset| {
+                points
+                    .iter()
+                    .map(|p| Point3::new(p.x, p.y, p.z + offset))
+                    .collect()
+            })
+            .collect();
+        let wrapped = PolicySurface::with_closure(
+            Surface::BSplineSurface(BSplineSurface::new(
+                (KnotVec::bezier_knot(2), KnotVec::from(knots)),
+                rows,
+            )),
+            MeshingPolicy::DEFAULT,
+            false,
+            Some(SplineAxisClosure::OPEN),
+        );
+        let native = (0.4, 0.82);
+        let exterior = (-(1.0_f64 + native.0 * native.0).sqrt(), native.1 - 0.125);
+        let point = wrapped.subs(native.0, native.1);
+        assert!((wrapped.subs(exterior.0, exterior.1) - point).magnitude() < 1.0e-10);
+        let wrapped = wrapped
+            .native_inverse_retry()
+            .expect("ordinary spline retry");
+        let actual = wrapped.prefer_native_inverse(point, exterior, 100);
+        assert_eq!(
+            actual, exterior,
+            "a remote root changed the regular sheet orientation"
+        );
+    }
+
+    #[test]
+    fn ordinary_spline_preserves_exterior_inverse_when_no_native_root_exists() {
+        let knots = (KnotVec::bezier_knot(3), KnotVec::bezier_knot(1));
+        let controls = [0.0, 1.0 / 3.0, 2.0 / 3.0, 0.9]
+            .into_iter()
+            .map(|x| vec![Point3::new(x, 0.0, 0.0), Point3::new(x, 1.0, 0.0)])
+            .collect();
+        let inner = Surface::BSplineSurface(BSplineSurface::new(knots, controls));
+        // This point lies beyond the native patch's x<=0.9 control hull.
+        let point = inner.subs(2.0, 0.5);
+        let wrapped = PolicySurface::with_closure(
+            inner,
+            MeshingPolicy::DEFAULT,
+            false,
+            Some(SplineAxisClosure::OPEN),
+        );
+        let uv = wrapped
+            .search_parameter(point, (2.0, 0.5), 100)
+            .expect("retain the source's exterior inverse when no native root exists");
+        assert!(uv.0 > 1.0);
+        assert!((wrapped.subs(uv.0, uv.1) - point).magnitude() < 1.0e-6);
+    }
+
+    #[test]
+    fn ordinary_spline_preserves_nearly_collapsed_edge_inverse_representative() {
+        // S(u,v)=(u,u*v,1e-10*(v-0.1*v^3)). At u=0 the edge is
+        // numerically collapsed; distinct v roots cannot select a trim branch
+        // reliably. Its exterior inverse must keep the source representative.
+        let controls = [0.0, 1.0 / 3.0, 2.0 / 3.0, 0.9];
+        for scale in [1.0, 1000.0] {
+            let rows = [0.0, 1.0]
+                .into_iter()
+                .map(|u| {
+                    controls
+                        .iter()
+                        .enumerate()
+                        .map(|(j, z)| {
+                            Point3::new(
+                                scale * u,
+                                scale * u * (j as f64 / 3.0),
+                                scale * 1.0e-10 * z,
+                            )
+                        })
+                        .collect()
+                })
+                .collect();
+            let inner = Surface::BSplineSurface(BSplineSurface::new(
+                (KnotVec::bezier_knot(1), KnotVec::bezier_knot(3)),
+                rows,
+            ));
+            let wrapped = PolicySurface::with_closure(
+                inner,
+                MeshingPolicy::DEFAULT,
+                false,
+                Some(SplineAxisClosure::OPEN),
+            );
+            let source = (0.0, 3.0);
+            let point = wrapped.subs(source.0, source.1);
+            let actual = wrapped.prefer_native_inverse(point, source, 100);
+            assert_eq!(
+                actual, source,
+                "an ambiguous near-pole root must preserve trim continuity"
+            );
+        }
     }
 
     fn v_closed() -> SplineAxisClosure {

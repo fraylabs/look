@@ -780,11 +780,12 @@ impl Table {
                         self.shape_definition_representation
                             .insert(*id, Deserialize::deserialize(&record.parameter)?);
                     }
-                    "SHAPE_REPRESENTATION" => {
-                        self.shape_representation
-                            .insert(*id, Deserialize::deserialize(&record.parameter)?);
-                    }
-                    "ADVANCED_BREP_SHAPE_REPRESENTATION" => {
+                    // These subtypes add no attributes to SHAPE_REPRESENTATION.
+                    // Surface models can be definition geometry linked from a
+                    // frame-only representation, just like solid BREPs.
+                    "SHAPE_REPRESENTATION"
+                    | "ADVANCED_BREP_SHAPE_REPRESENTATION"
+                    | "MANIFOLD_SURFACE_SHAPE_REPRESENTATION" => {
                         self.shape_representation
                             .insert(*id, Deserialize::deserialize(&record.parameter)?);
                     }
@@ -3065,7 +3066,7 @@ impl TryFrom<&ElementarySurfaceAny> for ElementarySurface {
             Plane(x) => Self::Plane(x.as_ref().into()),
             SphericalSurface(x) => Self::Sphere(x.as_ref().into()),
             CylindricalSurface(x) => Self::CylindricalSurface(x.as_ref().into()),
-            ToroidalSurface(x) => Self::ToroidalSurface(x.as_ref().into()),
+            ToroidalSurface(x) => Self::ToroidalSurface(x.as_ref().try_into()?),
             DegenerateToroidalSurface(x) => Self::DegenerateToroidalSurface(x.as_ref().try_into()?),
             ConicalSurface(x) => Self::ConicalSurface(x.as_ref().into()),
         })
@@ -3182,19 +3183,37 @@ pub struct ToroidalSurface {
     minor_radius: f64,
 }
 
-impl From<&ToroidalSurface> for step_geometry::ToroidalSurface {
+impl TryFrom<&ToroidalSurface> for step_geometry::ToroidalSurface {
+    type Error = StepConvertingError;
     #[inline(always)]
-    fn from(
+    fn try_from(
         ToroidalSurface {
             position,
             major_radius,
             minor_radius,
             ..
         }: &ToroidalSurface,
-    ) -> Self {
+    ) -> Result<Self, Self::Error> {
+        // SolidWorks/ProE use a negative major radius to reverse bound wires,
+        // not to move the generating circle to a negative radial coordinate.
+        // Match OCCT's StepToGeom::MakeToroidalSurface (absolute radius) and
+        // StepToTopoDS_TranslateFace (reversed wire sense). The carrier keeps
+        // the original UV chart so source pcurves evaluate in that chart;
+        // shell conversion applies the extra bound-wire reversal.
+        if !major_radius.is_finite()
+            || !minor_radius.is_finite()
+            || *major_radius == 0.0
+            || *minor_radius <= 0.0
+        {
+            return Err(format!(
+                "unsupported toroidal_surface radii: major={major_radius}, minor={minor_radius}; \
+                 major must be nonzero and minor positive, both finite"
+            )
+            .into());
+        }
         let mat = Matrix4::from(position);
-        let torus = Torus::new(Point3::origin(), *major_radius, *minor_radius);
-        Processor::new(torus).transformed(mat)
+        let torus = Torus::new(Point3::origin(), major_radius.abs(), *minor_radius);
+        Ok(Processor::new(torus).transformed(mat))
     }
 }
 
@@ -3931,6 +3950,17 @@ impl EdgeCurve {
         Ok(curve)
     }
     pub fn parse_curve3d(&self) -> Result<Curve3D, StepConvertingError> {
+        self.parse_curve3d_impl(false)
+    }
+
+    /// Shell tessellation validates source incidence with its source/mesh
+    /// tolerance and can recover interior B-spline trims. Do not reject those
+    /// edges at the conversion layer's fixed numerical tolerance.
+    pub(crate) fn parse_curve3d_for_tessellation(&self) -> Result<Curve3D, StepConvertingError> {
+        self.parse_curve3d_impl(true)
+    }
+
+    fn parse_curve3d_impl(&self, defer_incidence: bool) -> Result<Curve3D, StepConvertingError> {
         let p = Point3::from(&self.edge_start.vertex_geometry);
         let q = Point3::from(&self.edge_end.vertex_geometry);
         let (p, q) = match self.same_sense {
@@ -3954,6 +3984,9 @@ impl EdgeCurve {
                 // edge that converted correctly today.
                 if let Some(fallback) = Self::reconciling_pcurve_fallback(&ctx, self, p, q)? {
                     return Ok(fallback);
+                }
+                if defer_incidence {
+                    return Ok(curve);
                 }
                 let (front_residual, back_residual) = Self::best_endpoint_residuals(&curve, p, q);
                 Err(format!(
@@ -4039,7 +4072,24 @@ impl EdgeCurve {
     ) -> Result<Curve3D, StepConvertingError> {
         let ctx = ToleranceCtx::unscaled_legacy();
         let mut curve = match curve {
-            CurveAny::Line(_) => Curve3D::Line(Line(p, q)),
+            CurveAny::Line(line) => {
+                // Source vertices may carry a larger uncertainty than the
+                // feature itself. Preserve the declared carrier, just as the
+                // 2D path does, instead of collapsing distinct parallel edges.
+                let line = truck::Line::<Point3>::from(line.as_ref());
+                let endpoint = |point| {
+                    let projected = line.projection(point);
+                    // Keep numerically incident shared vertices exact. Moving
+                    // them by roundoff can create contradictory trim parity.
+                    // Larger source uncertainty still preserves the carrier.
+                    if ctx.near_pt(projected, point) {
+                        point
+                    } else {
+                        projected
+                    }
+                };
+                Curve3D::Line(Line(endpoint(p), endpoint(q)))
+            }
             CurveAny::BoundedCurve(b) => b.as_ref().try_into()?,
             CurveAny::Conic(curve) => match curve.as_ref() {
                 Conic::Circle(circle) => {
@@ -4175,7 +4225,9 @@ impl EdgeCurve {
                 // `master_representation` preference. A pcurve realization is
                 // only ever reached through the gated fallback in
                 // `parse_curve3d`, never branched to here.
-                Self::sub_parse_curve3d(&c.curve_3d, p, q, same_sense)?
+                // The recursive conversion already applies same_sense.
+                // Returning avoids inverting a reversed surface curve twice.
+                return Self::sub_parse_curve3d(&c.curve_3d, p, q, same_sense);
             }
         };
         if !same_sense {
@@ -4512,7 +4564,7 @@ pub struct ProductContext {
 pub struct Product {
     pub id: String,
     pub name: String,
-    pub description: String,
+    pub description: Option<String>,
     #[holder(use_place_holder)]
     pub frame_of_reference: Vec<ProductContext>,
 }
@@ -4523,7 +4575,7 @@ pub struct Product {
 #[holder(generate_deserialize)]
 pub struct ProductDefinitionFormation {
     pub id: String,
-    pub description: String,
+    pub description: Option<String>,
     #[holder(use_place_holder)]
     pub of_product: Product,
 }
@@ -4545,7 +4597,7 @@ pub struct ProductDefinitionContext {
 #[holder(generate_deserialize)]
 pub struct ProductDefinition {
     pub id: String,
-    pub description: String,
+    pub description: Option<String>,
     #[holder(use_place_holder)]
     pub formation: ProductDefinitionFormation,
     #[holder(use_place_holder)]
@@ -4567,8 +4619,8 @@ pub enum CharacterizedDefinition {
 #[holder(field = product_definition_shape)]
 #[holder(generate_deserialize)]
 pub struct ProductDefinitionShape {
-    pub name: String,
-    pub description: String,
+    pub name: Option<String>,
+    pub description: Option<String>,
     #[holder(use_place_holder)]
     pub definition: CharacterizedDefinition,
 }
@@ -4612,8 +4664,8 @@ pub struct ShapeDefinitionRepresentation {
 #[holder(field = shape_representation_relationship)]
 #[holder(generate_deserialize)]
 pub struct ShapeRepresentationRelationship {
-    pub name: String,
-    pub description: String,
+    pub name: Option<String>,
+    pub description: Option<String>,
     #[holder(use_place_holder)]
     pub rep_1: ShapeRepresentation,
     #[holder(use_place_holder)]
@@ -4625,8 +4677,8 @@ pub struct ShapeRepresentationRelationship {
 #[holder(field = shape_representation_relationship_with_transformation)]
 #[holder(generate_deserialize)]
 pub struct ShapeRepresentationRelationshipWithTransformation {
-    pub name: String,
-    pub description: String,
+    pub name: Option<String>,
+    pub description: Option<String>,
     #[holder(use_place_holder)]
     pub rep_1: ShapeRepresentation,
     #[holder(use_place_holder)]
@@ -4642,7 +4694,7 @@ pub struct ShapeRepresentationRelationshipWithTransformation {
 pub struct NextAssemblyUsageOccurrence {
     pub id: String,
     pub name: String,
-    pub description: String,
+    pub description: Option<String>,
     #[holder(use_place_holder)]
     pub relating_product_definition: ProductDefinition,
     #[holder(use_place_holder)]
@@ -4655,8 +4707,8 @@ pub struct NextAssemblyUsageOccurrence {
 #[holder(field = item_defined_transformation)]
 #[holder(generate_deserialize)]
 pub struct ItemDefinedTransformation {
-    name: String,
-    description: String,
+    name: Option<String>,
+    description: Option<String>,
     #[holder(use_place_holder)]
     transform_item_1: Axis2Placement,
     #[holder(use_place_holder)]
