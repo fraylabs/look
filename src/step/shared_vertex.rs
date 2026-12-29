@@ -6,6 +6,7 @@
 //! position consistently throughout the display shell or leave it untouched.
 
 use super::policy_geometry::{PolicyCurve, PolicySurface};
+use rayon::prelude::*;
 use truck_meshalgo::prelude::*;
 use truck_meshalgo::tessellation::source_edge::{
     ParamTraversal, SOURCE_INCIDENCE_TOLERANCE, SourceEdgeTraversal as Traversal,
@@ -23,17 +24,30 @@ pub(super) fn reconcile(shell: &mut Shell, tol: f64) {
     else {
         return;
     };
-    for edge in &shell.edges {
-        if !matches!(
-            edge.curve.inner(),
-            Curve3D::BSplineCurve(_) | Curve3D::NurbsCurve(_)
-        ) {
-            continue;
-        }
-        // Preserve Truck's per-edge panic containment on malformed input.
-        if let Ok(Some((i, p))) = std::panic::catch_unwind(|| candidate(shell, edge, eps, tol)) {
-            shell.vertices[i] = p;
-        }
+    // Accept only the first valid proposal in source order. A move can
+    // affect the other edges at this junction and their neighbors, so
+    // discard all speculative work past that point and resume on the
+    // updated vertices. No shell-sized list of proposals is needed.
+    let mut remaining = shell.edges.as_slice();
+    while let Some((offset, (i, point))) =
+        remaining
+            .par_iter()
+            .enumerate()
+            .find_map_first(|(index, edge)| {
+                if !matches!(
+                    edge.curve.inner(),
+                    Curve3D::BSplineCurve(_) | Curve3D::NurbsCurve(_)
+                ) {
+                    return None;
+                }
+                // Preserve Truck's per-edge panic containment on malformed input.
+                let proposal =
+                    std::panic::catch_unwind(|| candidate(shell, edge, eps, tol)).ok()??;
+                Some((index, proposal))
+            })
+    {
+        shell.vertices[i] = point;
+        remaining = &remaining[offset + 1..];
     }
 }
 
@@ -193,6 +207,32 @@ mod tests {
         let y = shell.vertices[0].y;
         assert!(y <= EPS && (1.8 * EPS - y).abs() <= EPS, "shared y {y}");
         assert_eq!(shell.source_geometric_uncertainty, Some(EPS));
+    }
+
+    #[test]
+    fn earlier_shared_vertex_repair_invalidates_later_proposal() {
+        // Both carriers initially propose distinct, valid midpoints.
+        // After the first edit the second carrier is already within EPS.
+        let mut shell = junction(1.8 * EPS, 0.);
+        let offset = 1.7 * EPS;
+        shell.vertices[2] = Point3::new(1., offset, 0.);
+        shell.edges[1] = CompressedEdge {
+            vertices: (0, 2),
+            curve: PolicyCurve::new(
+                Curve3D::BSplineCurve(BSplineCurve::new(
+                    KnotVec::bezier_knot(1),
+                    vec![Point3::new(-1., offset, 0.), shell.vertices[2]],
+                )),
+                Default::default(),
+                false,
+            ),
+        };
+        crate::step::traversal_grid::prepare(&mut shell, 0.01);
+        let (_, expected) = candidate(&shell, &shell.edges[0], EPS, 0.01).unwrap();
+        let (_, stale) = candidate(&shell, &shell.edges[1], EPS, 0.01).unwrap();
+        assert_ne!(expected, stale);
+        reconcile(&mut shell, 0.01);
+        assert_eq!(shell.vertices[0], expected);
     }
 
     #[test]

@@ -129,11 +129,13 @@ impl Samples {
 
 pub(super) fn prepare(shell: &mut CompressedShell<Point3, PolicyCurve, PolicySurface>, tol: f64) {
     let vertices = &shell.vertices;
-    for edge in &mut shell.edges {
+    // Each table claims a slot atomically. When requests race for
+    // the last one, the loser still runs the exact evaluator.
+    shell.edges.par_iter_mut().for_each(|edge| {
         let curve = edge.curve.inner();
         let (i, j) = edge.vertices;
         if i == j || !matches!(curve, Curve3D::BSplineCurve(_) | Curve3D::NurbsCurve(_)) {
-            continue;
+            return;
         }
         // Preserve the per-edge panic boundary for malformed inputs.
         if let Ok(Some(grid)) =
@@ -141,7 +143,7 @@ pub(super) fn prepare(shell: &mut CompressedShell<Point3, PolicyCurve, PolicySur
         {
             edge.curve.grid = Some(Arc::new(grid));
         }
-    }
+    });
 }
 
 #[cfg(test)]
