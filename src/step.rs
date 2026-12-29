@@ -747,6 +747,7 @@ fn mesh_shell(
         signed_torus_surfaces,
     );
     traversal_grid::prepare(&mut wrapped, tolerance);
+    // Repairs must finish before any retry can sample a shared trim.
     shared_vertex::reconcile(&mut wrapped, tolerance);
     policy_geometry::trim_linear_edges(&mut wrapped, tolerance);
     let outcome = ruled_refinement::triangulate(&mut wrapped, tolerance, |shell| {
