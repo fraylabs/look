@@ -13,7 +13,8 @@
 //! tolerance (or, for surfaces, a minimum circumferential sample count) from
 //! the policy and then delegate to the inner geometry. Truck's own machinery
 //! does the actual subdivision, so the hard cases are handled exactly as
-//! before.
+//! before. A linear spline with a verified interior endpoint also uses its
+//! trimmed parameter interval for sampling.
 //!
 //! The wrappers preserve the inner geometry's identity, so the cylinder/cone
 //! identification callbacks used by the formal recovery routes still see the
@@ -99,10 +100,69 @@ fn circular_radius(curve: &Curve3D) -> Option<f64> {
     }
 }
 
+/// A two-control-point linear spline can extend beyond the topological
+/// edge. Sampling the full range and then replacing the endpoints can
+/// reverse the first or last segment when the overhang is less than the
+/// display tolerance. Project both vertices onto the affine carrier once
+/// for all incident faces. Require source precision and forward traversal.
+pub(super) fn trim_linear_edges(
+    shell: &mut CompressedShell<Point3, PolicyCurve, PolicySurface>,
+    tol: f64,
+) {
+    let Some(eps) = shell
+        .source_geometric_uncertainty
+        .filter(|&e| e > 0.0 && e < tol)
+    else {
+        return;
+    };
+    for edge in &mut shell.edges {
+        edge.curve.linear_trim = linear_trim(edge, &shell.vertices, eps, tol);
+    }
+}
+
+fn linear_trim(
+    edge: &CompressedEdge<PolicyCurve>,
+    vertices: &[Point3],
+    eps: f64,
+    tol: f64,
+) -> Option<(f64, f64)> {
+    let Curve3D::BSplineCurve(spline) = edge.curve.inner() else {
+        return None;
+    };
+    let &[a, b] = spline.control_points().as_slice() else {
+        return None;
+    };
+    // Beyond mesh tolerance Truck already isolates the source interval.
+    // Leave that path alone, including its sampling on neighboring faces.
+    if spline.degree() != 1
+        || (b - a).magnitude() <= eps
+        || (*vertices.get(edge.vertices.0)? - a).magnitude() > tol
+        || (*vertices.get(edge.vertices.1)? - b).magnitude() > tol
+    {
+        return None;
+    }
+    let (lo, hi) = spline.evaluation_range();
+    let project = |i: usize| {
+        let p = *vertices.get(i)?;
+        if (p - a).magnitude() <= eps {
+            return Some(lo);
+        }
+        if (p - b).magnitude() <= eps {
+            return Some(hi);
+        }
+        let t = (p - a).dot(b - a) / (b - a).magnitude2();
+        let u = lo + (hi - lo) * t;
+        ((0.0..=1.0).contains(&t) && (spline.subs(u) - p).magnitude() <= eps).then_some(u)
+    };
+    let start = project(edge.vertices.0)?;
+    let end = project(edge.vertices.1)?;
+    (start < end && (start > lo || end < hi)).then_some((start, end))
+}
+
 /// A STEP edge curve carrying the meshing policy and a precomputed eligibility
 /// flag.
 ///
-/// Forwards [`ParametricCurve`] / [`BoundedCurve`] unchanged and overrides
+/// Restricts the evaluation range only for [`linear_trim`] and overrides
 /// [`ParameterDivision1D`] to apply the angular floor — but only when
 /// [`eligible`](Self::new) is set, i.e. the edge is a certified circle whose
 /// every incident face is in the target set. Ineligible edges (non-circles,
@@ -113,6 +173,7 @@ pub struct PolicyCurve {
     inner: Curve3D,
     policy: MeshingPolicy,
     eligible: bool,
+    linear_trim: Option<(f64, f64)>,
 }
 
 impl PolicyCurve {
@@ -122,6 +183,7 @@ impl PolicyCurve {
             inner,
             policy,
             eligible,
+            linear_trim: None,
         }
     }
 
@@ -167,7 +229,8 @@ impl ParametricCurve for PolicyCurve {
 impl BoundedCurve for PolicyCurve {
     #[inline]
     fn evaluation_range(&self) -> (f64, f64) {
-        self.inner.evaluation_range()
+        self.linear_trim
+            .unwrap_or_else(|| self.inner.evaluation_range())
     }
 
     #[inline]
@@ -1140,6 +1203,33 @@ mod quotient_tests {
     use super::*;
     use truck_geometry::prelude::{BSplineSurface, KnotVec, Point3};
     use truck_meshalgo::prelude::{InnerSpace, ParametricSurface};
+
+    #[test]
+    fn linear_spline_samples_cannot_double_back_past_a_trim_vertex() {
+        use truck_stepio::r#in::step_geometry::{BSplineCurve, KnotVec};
+        use truck_topology::compress::CompressedEdge;
+        let point = |x| Point3::new(x, 0.0, 0.0);
+        let shell = CompressedShell {
+            vertices: vec![point(0.0), point(0.92)],
+            edges: vec![CompressedEdge {
+                vertices: (0, 1),
+                curve: Curve3D::BSplineCurve(BSplineCurve::new(
+                    KnotVec::bezier_knot(1),
+                    vec![point(0.0), point(1.0)],
+                )),
+            }],
+            faces: vec![],
+            source_geometric_uncertainty: Some(1.0e-5),
+        };
+        let mut wrapped = wrap_shell(shell, MeshingPolicy::DEFAULT);
+        trim_linear_edges(&mut wrapped, 0.1);
+        let curve = &wrapped.edges[0].curve;
+        // A coarse display tolerance accepts the evaluator end and replaces
+        // the last sample with 0.92. The preceding 15/16 sample overshoots.
+        let (lo, hi) = curve.evaluation_range();
+        assert!(curve.subs(lo + (hi - lo) * 15.0 / 16.0).x < 0.92);
+        assert!((curve.subs(hi).x - 0.92).abs() < 1e-10);
+    }
 
     #[test]
     fn torus_and_sphere_boundaries_keep_038_sampling() {

@@ -343,3 +343,51 @@ fn compiled_scene_preserves_declared_and_lost_step_faces() {
     assert_eq!(stats.declared_faces, declared + 1);
     assert_eq!(stats.lost_faces, 1);
 }
+
+#[test]
+fn helically_trimmed_cylinder_tracks_the_surface_between_trims() {
+    // A radius-3 cylinder trimmed by two winding curves separated by 8
+    // along the axis. Each covers two revolutions. The open face has no
+    // caps or neighboring faces that could hide a chord through the core.
+    let path = fixture("ribbon.step");
+    let scene = compile_scene(&path, UpAxis::Z, &mut Timings::default()).unwrap();
+    assert_eq!(scene.statistics.step_import.unwrap().lost_faces, 0);
+    assert_ribbon(&scene.geometries[0], 1.0);
+
+    // Reversing the surface sense swaps the processor's two parameter axes.
+    let dir = tempfile::tempdir().unwrap();
+    let reversed = dir.path().join("reversed.step");
+    let text = read_step(&path).replace(
+        "ADVANCED_FACE('',(#3),#5,.T.)",
+        "ADVANCED_FACE('',(#3),#5,.F.)",
+    );
+    std::fs::write(&reversed, text).unwrap();
+    let scene = compile_scene(&reversed, UpAxis::Z, &mut Timings::default()).unwrap();
+    assert_ribbon(&scene.geometries[0], -1.0);
+}
+
+fn assert_ribbon(mesh: &look::scene::Geometry, sense: f32) {
+    let mut area = 0.0;
+    let mut worst = 0.0_f32;
+    for tri in mesh.indices.chunks_exact(3) {
+        let [a, b, c] =
+            [tri[0], tri[1], tri[2]].map(|i| glam::Vec3::from(mesh.vertices[i as usize].position));
+        let cross = (b - a).cross(c - a);
+        assert!(
+            sense * cross.truncate().dot((a + b + c).truncate()) > 0.0,
+            "inconsistent winding"
+        );
+        area += cross.length() * 0.5;
+        for midpoint in [(a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5] {
+            worst = worst.max((midpoint.truncate().length() - 3.0).abs());
+        }
+    }
+    let tolerance = glam::vec3(6.0, 6.0, 32.0).length()
+        * look::step::meshing_policy::MeshingPolicy::DEFAULT.relative_linear_deflection as f32;
+    assert!(
+        worst <= tolerance,
+        "radial error {worst} exceeds {tolerance}"
+    );
+    let expected_area = 2.0 * std::f32::consts::TAU * 3.0 * 8.0;
+    assert!((area / expected_area - 1.0).abs() < 0.01, "area {area}");
+}
