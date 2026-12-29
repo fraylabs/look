@@ -6,7 +6,7 @@
 | 20261229-step-import | screen | 205d7e5 | hill-climb/20261229-step-import-r1-screen | badcf54 | rejected, 267 ms | [Report](docs/20261229-step-import.md) | removed; branch retained |
 | 20261229-step-import | batch | 205d7e5 | hill-climb/20261229-step-import-r1-batch | 86a067e | rejected, 285 ms | [Report](docs/20261229-step-import.md) | removed; branch retained |
 | 20261229-step-import | grid | 205d7e5 | hill-climb/20261229-step-import-r1-grid | 743bac7 | accepted, 149 ms isolated | [Report](docs/20261229-step-import.md) | removed; branch retained |
-| 20261229-step-50 | campaign | 721d8ff | hill-climb/20261229-step-50 | 06cb873 | open, measured 46.8 ms | [Report](docs/20261229-step-50.md) | ../look.worktrees/20261229-step-50 |
+| 20261229-step-50 | campaign | 721d8ff | hill-climb/20261229-step-50 | 06cb873 | closed, 46.8 ms median | [Report](docs/20261229-step-50.md) | removed; branch retained |
 | 20261229-step-50 | r1-pipeline | 721d8ff | hill-climb/20261229-step-50-r1-pipeline | 9dcd515 | rejected, 89.6 ms | [Report](docs/20261229-step-50.md) | removed; branch retained |
 | 20261229-step-50 | r1-interval | 721d8ff | hill-climb/20261229-step-50-r1-interval | bc6b4ee | rejected, 85.6 ms | [Report](docs/20261229-step-50.md) | removed; branch retained |
 | 20261229-step-50 | r1-affine | 721d8ff | hill-climb/20261229-step-50-r1-affine | 3c4462b | accepted, 83.4 ms | [Report](docs/20261229-step-50.md) | removed; branch retained |
